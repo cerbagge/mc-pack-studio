@@ -28,6 +28,8 @@ pub struct PixelEditor {
     pub interpolate: bool,
     playing: bool,
     stroke: bool,
+    /// 이번 획을 시작하기 전 상태 (작업 이름, 이미지, 수정됨 여부). 획이 끝날 때 바뀌었으면 히스토리에 남긴다.
+    before: Option<(String, RgbaImage, bool)>,
     pub dirty: bool,
     hover: Option<(u32, u32)>,
     picker: ColorPicker,
@@ -53,6 +55,7 @@ impl Default for PixelEditor {
             interpolate: false,
             playing: true,
             stroke: false,
+            before: None,
             dirty: false,
             hover: None,
             picker: ColorPicker::default(),
@@ -111,6 +114,41 @@ impl PixelEditor {
                 self.undo.remove(0);
             }
             self.redo.clear();
+        }
+    }
+
+    /// 캔버스를 누른 순간
+    fn begin_stroke(&mut self, x: u32, y: u32) {
+        if self.tool != 3 {
+            if let Some(img) = &self.img {
+                self.before = Some((TOOLS[self.tool].to_string(), img.clone(), self.dirty));
+            }
+            self.use_color(self.color);
+        }
+        self.stroke = true;
+        self.apply_tool(x, y);
+    }
+
+    /// 누른 채로 끌 때 (연필·지우개만 이어 그린다)
+    fn continue_stroke(&mut self, x: u32, y: u32) {
+        if self.before.is_some() && self.tool <= 1 {
+            self.apply_tool(x, y);
+        }
+    }
+
+    /// 손을 뗐을 때: 실제로 바뀐 경우에만 히스토리에 남긴다
+    fn end_stroke(&mut self) {
+        self.stroke = false;
+        if let Some((label, prev, was_dirty)) = self.before.take() {
+            if self.img.as_ref() != Some(&prev) {
+                self.undo.push((label, prev));
+                if self.undo.len() > 100 {
+                    self.undo.remove(0);
+                }
+                self.redo.clear();
+            } else {
+                self.dirty = was_dirty;
+            }
         }
     }
 
@@ -326,7 +364,8 @@ impl PixelEditor {
         }
         let size = vec2(w as f32 * self.zoom, h as f32 * self.zoom);
         let rect = Rect::from_center_size(pos2(area.center().x, area.min.y + (area.height() - 30.0) / 2.0), size);
-        let resp = ui.interact(rect, ui.scope_id().with("canvas"), Sense::click_and_drag());
+        // 캔버스가 영역보다 크면 넘친 부분은 그리지 않으므로, 클릭도 보이는 부분에서만 받는다
+        let resp = ui.interact(rect.intersect(area), ui.scope_id().with("canvas"), Sense::click_and_drag());
         let p = ui.painter_at(area);
         theme::checker(&p, rect, (self.zoom * 4.0).clamp(6.0, 16.0));
         let uv = Rect::from_min_max(pos2(x0 as f32 / iw as f32, y0 as f32 / ih as f32), pos2((x0 + w) as f32 / iw as f32, (y0 + h) as f32 / ih as f32));
@@ -355,19 +394,14 @@ impl PixelEditor {
                 let (px, py) = (((pos.x - rect.min.x) / self.zoom) as i64, ((pos.y - rect.min.y) / self.zoom) as i64);
                 if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
                     if !self.stroke {
-                        if self.tool != 3 {
-                            self.push_undo(TOOLS[self.tool]);
-                            self.use_color(self.color);
-                        }
-                        self.stroke = true;
-                        self.apply_tool(px as u32, py as u32);
-                    } else if self.tool <= 1 {
-                        self.apply_tool(px as u32, py as u32);
+                        self.begin_stroke(px as u32, py as u32);
+                    } else {
+                        self.continue_stroke(px as u32, py as u32);
                     }
                 }
             }
-        } else {
-            self.stroke = false;
+        } else if self.stroke {
+            self.end_stroke();
         }
         if ui.rect_contains_pointer(area) && !self.picker.open {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -571,6 +605,26 @@ mod tests {
         flood(&mut img, 0, 0, Rgba([255, 0, 0, 255]), (0, 0, 4, 4));
         assert_eq!(img.get_pixel(3, 3).0, [255, 0, 0, 255]);
         assert_eq!(img.get_pixel(0, 4).0, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn history_only_when_changed() {
+        let mut ed = PixelEditor::default();
+        ed.new_blank("assets/minecraft/textures/item/x.png", 16);
+        ed.dirty = false;
+        // 빈 픽셀을 지우개로 눌러도 바뀐 것이 없으므로 기록하지 않는다
+        ed.tool = 1;
+        ed.begin_stroke(0, 0);
+        ed.end_stroke();
+        assert!(!ed.can_undo());
+        assert!(!ed.dirty);
+        // 연필로 칠하면 한 번 기록한다
+        ed.tool = 0;
+        ed.begin_stroke(0, 0);
+        ed.continue_stroke(1, 0);
+        ed.end_stroke();
+        assert_eq!(ed.undo.len(), 1);
+        assert!(ed.dirty);
     }
 
     #[test]
