@@ -466,6 +466,37 @@ pub fn chip(ui: &mut Ui, text: &str, color: Color32) -> Response {
     resp
 }
 
+/// 계단형 패널(surface-1, 2px edge, 4px 그림자, 안쪽 하이라이트) 안에 내용을 그린다. 높이는 내용에 맞춘다.
+pub fn panel<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let start = ui.cursor().min + vec2(2.0, 2.0);
+    let inner = Rect::from_min_size(start + vec2(SPACE_4, SPACE_4), vec2(width - SPACE_4 * 2.0, f32::INFINITY));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    let out = add(&mut child);
+    let r = Rect::from_min_max(start, pos2(start.x + width, child.min_rect().max.y + SPACE_4));
+    let mut shapes = Vec::new();
+    for (rr, c) in [
+        (Rect::from_min_max(r.min - vec2(2.0, 2.0), r.max + vec2(2.0, 6.0)), EDGE),
+        (r.translate(vec2(0.0, 4.0)), BLOCK_SHADOW),
+        (r, SURFACE_1),
+    ] {
+        shapes.extend(notched_shapes(rr, NOTCH_MD, c));
+    }
+    shapes.push(egui::Shape::rect_filled(Rect::from_min_max(pos2(r.min.x + NOTCH_MD, r.min.y), pos2(r.max.x - NOTCH_MD, r.min.y + 2.0)), 0.0, BEVEL_LIGHT));
+    shapes.push(egui::Shape::rect_filled(Rect::from_min_max(pos2(r.min.x, r.min.y + NOTCH_MD), pos2(r.min.x + 2.0, r.max.y - NOTCH_MD)), 0.0, BEVEL_LIGHT));
+    shapes.push(egui::Shape::rect_filled(Rect::from_min_max(pos2(r.min.x + NOTCH_MD, r.max.y - 2.0), pos2(r.max.x - NOTCH_MD, r.max.y)), 0.0, BEVEL_DARK));
+    shapes.push(egui::Shape::rect_filled(Rect::from_min_max(pos2(r.max.x - 2.0, r.min.y + NOTCH_MD), pos2(r.max.x, r.max.y - NOTCH_MD)), 0.0, BEVEL_DARK));
+    ui.painter().set(bg, egui::Shape::Vec(shapes));
+    ui.allocate_rect(Rect::from_min_max(r.min - vec2(2.0, 2.0), r.max + vec2(4.0, 8.0)), Sense::hover());
+    out
+}
+
+/// 패널 안의 작은 제목 (label 글꼴, ink-muted)
+pub fn section(ui: &mut Ui, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    shadow_text(ui.painter(), pos2(rect.min.x, rect.center().y), egui::Align2::LEFT_CENTER, text, font_label(), INK_MUTED);
+}
+
 /// 드롭다운: 블록 모양 버튼 + 바로 아래 같은 폭으로 열리는 계단형 목록.
 /// 항목을 고르면 그 번호를 돌려준다.
 pub fn dropdown(ui: &mut Ui, id_salt: &str, text: &str, width: f32, items: &[String], selected: Option<usize>) -> Option<usize> {

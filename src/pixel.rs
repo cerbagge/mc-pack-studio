@@ -1,6 +1,7 @@
 //! 픽셀 편집기 + 텍스처 애니메이션(.png.mcmeta).
 
 use crate::pack::{Pack, Res, err};
+use crate::colorpick::ColorPicker;
 use crate::theme;
 use eframe::egui::{self, Color32, Rect, Sense, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use image::{Rgba, RgbaImage};
@@ -11,8 +12,9 @@ pub const TOOLS: [&str; 4] = ["연필", "지우개", "채우기", "스포이트"
 pub struct PixelEditor {
     pub rel: String,
     img: Option<RgbaImage>,
-    undo: Vec<RgbaImage>,
-    redo: Vec<RgbaImage>,
+    /// (작업 이름, 작업 전 이미지)
+    undo: Vec<(String, RgbaImage)>,
+    redo: Vec<(String, RgbaImage)>,
     pub tool: usize,
     pub color: Color32,
     recent: Vec<Color32>,
@@ -28,6 +30,7 @@ pub struct PixelEditor {
     stroke: bool,
     pub dirty: bool,
     hover: Option<(u32, u32)>,
+    picker: ColorPicker,
 }
 
 impl Default for PixelEditor {
@@ -52,6 +55,7 @@ impl Default for PixelEditor {
             stroke: false,
             dirty: false,
             hover: None,
+            picker: ColorPicker::default(),
         }
     }
 }
@@ -100,9 +104,9 @@ impl PixelEditor {
         }
     }
 
-    fn push_undo(&mut self) {
+    fn push_undo(&mut self, label: &str) {
         if let Some(img) = &self.img {
-            self.undo.push(img.clone());
+            self.undo.push((label.to_string(), img.clone()));
             if self.undo.len() > 100 {
                 self.undo.remove(0);
             }
@@ -110,17 +114,28 @@ impl PixelEditor {
         }
     }
 
-    fn undo(&mut self) {
-        if let (Some(prev), Some(cur)) = (self.undo.pop(), self.img.take()) {
-            self.redo.push(cur);
+    pub fn open_picker(&mut self) {
+        self.picker.open_with(self.color);
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo(&mut self) {
+        if let (Some((label, prev)), Some(cur)) = (self.undo.pop(), self.img.take()) {
+            self.redo.push((label, cur));
             self.img = Some(prev);
             self.tex_dirty = true;
             self.dirty = true;
         }
     }
-    fn redo(&mut self) {
-        if let (Some(next), Some(cur)) = (self.redo.pop(), self.img.take()) {
-            self.undo.push(cur);
+    pub fn redo(&mut self) {
+        if let (Some((label, next)), Some(cur)) = (self.redo.pop(), self.img.take()) {
+            self.undo.push((label, cur));
             self.img = Some(next);
             self.tex_dirty = true;
             self.dirty = true;
@@ -187,7 +202,7 @@ impl PixelEditor {
     }
 
     fn add_frame(&mut self) {
-        self.push_undo();
+        self.push_undo("프레임 추가");
         let (_, y0, w, _) = self.region();
         let img = self.img.as_ref().unwrap();
         let mut bigger = RgbaImage::new(img.width(), img.height() + w);
@@ -205,7 +220,7 @@ impl PixelEditor {
         if self.frames() <= 1 {
             return;
         }
-        self.push_undo();
+        self.push_undo("프레임 삭제");
         let img = self.img.as_ref().unwrap();
         let w = img.width();
         let mut out = RgbaImage::new(w, img.height() - w);
@@ -224,10 +239,9 @@ impl PixelEditor {
         self.dirty = true;
     }
 
-    /// 편집기 본체. 반환: 사용자에게 보여 줄 메시지
+    /// 편집기 본체: 왼쪽 도구 열 | 가운데 캔버스 | 오른쪽 패널(미리보기·프레임·히스토리)
     pub fn ui(&mut self, ui: &mut Ui) {
         let Some(img) = &self.img else {
-            theme::muted(ui, "아이템 목록에서 고르거나, 위에서 텍스처 경로를 입력해 여십시오.");
             return;
         };
         let (iw, ih) = (img.width(), img.height());
@@ -239,183 +253,283 @@ impl PixelEditor {
             }
             self.tex_dirty = false;
         }
-        // 단축키
-        let (z, y) = ui.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::Z), i.modifiers.command && i.key_pressed(egui::Key::Y)));
-        if z {
-            self.undo();
-        }
-        if y {
-            self.redo();
-        }
-
-        ui.horizontal_top(|ui| {
-            // 왼쪽: 도구
-            ui.vertical(|ui| {
-                ui.set_width(150.0);
-                for (i, t) in TOOLS.iter().enumerate() {
-                    let kind = if self.tool == i { theme::Kind::On } else { theme::Kind::Normal };
-                    if theme::block_button(ui, t, kind, Some(140.0)).clicked() {
-                        self.tool = i;
-                    }
-                }
-                ui.add_space(theme::SPACE_3);
-                ui.horizontal(|ui| {
-                    if ui.add_enabled_ui(!self.undo.is_empty(), |ui| theme::mini_button(ui, "되돌리기", false)).inner.clicked() {
-                        self.undo();
-                    }
-                    if ui.add_enabled_ui(!self.redo.is_empty(), |ui| theme::mini_button(ui, "다시", false)).inner.clicked() {
-                        self.redo();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    theme::checkbox(ui, &mut self.grid);
-                    ui.label("격자");
-                });
-            });
-
-            // 가운데: 캔버스
-            let (x0, y0, w, h) = self.region();
-            let avail = ui.available_size() - vec2(240.0, 0.0);
-            let fit = ((avail.x.min(avail.y - 30.0)) / w.max(h) as f32).floor().max(1.0);
-            if self.zoom <= 0.0 {
-                self.zoom = fit.min(32.0);
+        if !self.picker.open {
+            let (z, y) = ui.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::Z), i.modifiers.command && i.key_pressed(egui::Key::Y)));
+            if z {
+                self.undo();
             }
-            ui.vertical(|ui| {
-                let size = vec2(w as f32 * self.zoom, h as f32 * self.zoom);
-                let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
-                let p = ui.painter_at(rect);
-                p.rect_filled(rect.expand(8.0), 0.0, theme::SURFACE_0);
-                theme::checker(&p, rect, (self.zoom * 4.0).max(6.0).min(16.0));
-                let uv = Rect::from_min_max(pos2(x0 as f32 / iw as f32, y0 as f32 / ih as f32), pos2((x0 + w) as f32 / iw as f32, (y0 + h) as f32 / ih as f32));
-                p.image(self.tex.as_ref().unwrap().id(), rect, uv, Color32::WHITE);
-                if self.grid && self.zoom >= 6.0 {
-                    for i in 1..w {
-                        let x = rect.min.x + i as f32 * self.zoom;
-                        p.line_segment([pos2(x, rect.min.y), pos2(x, rect.max.y)], (1.0, theme::GRID_LINE));
-                    }
-                    for i in 1..h {
-                        let yy = rect.min.y + i as f32 * self.zoom;
-                        p.line_segment([pos2(rect.min.x, yy), pos2(rect.max.x, yy)], (1.0, theme::GRID_LINE));
-                    }
-                }
-                self.hover = resp.hover_pos().map(|pos| {
-                    (((pos.x - rect.min.x) / self.zoom) as u32, ((pos.y - rect.min.y) / self.zoom) as u32)
-                }).filter(|(x, y)| *x < w && *y < h);
-                if let Some((hx, hy)) = self.hover {
-                    let cell = Rect::from_min_size(pos2(rect.min.x + hx as f32 * self.zoom, rect.min.y + hy as f32 * self.zoom), vec2(self.zoom, self.zoom));
-                    p.rect_stroke(cell, 0.0, (1.0, theme::FOCUS), egui::StrokeKind::Inside);
-                }
-                let down = resp.is_pointer_button_down_on();
-                if down {
-                    if let Some(pos) = resp.interact_pointer_pos() {
-                        let (px, py) = (((pos.x - rect.min.x) / self.zoom) as i64, ((pos.y - rect.min.y) / self.zoom) as i64);
-                        if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
-                            if !self.stroke {
-                                if self.tool != 3 {
-                                    self.push_undo();
-                                    self.use_color(self.color);
-                                }
-                                self.stroke = true;
-                                self.apply_tool(px as u32, py as u32);
-                            } else if self.tool <= 1 {
-                                self.apply_tool(px as u32, py as u32);
-                            }
+            if y {
+                self.redo();
+            }
+        }
+
+        let area = ui.available_rect_before_wrap();
+        let left_w = 72.0;
+        let right_w = 300.0;
+        let gap = theme::SPACE_5;
+        let left = Rect::from_min_max(area.min, pos2(area.min.x + left_w, area.max.y));
+        let right = Rect::from_min_max(pos2(area.max.x - right_w, area.min.y), area.max);
+        let center = Rect::from_min_max(pos2(left.max.x + gap, area.min.y), pos2(right.min.x - gap, area.max.y));
+
+        self.tools_column(ui, left);
+        self.canvas(ui, center, iw, ih);
+        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(right));
+        egui::ScrollArea::vertical().id_salt("pixel-right").auto_shrink([false, false]).show(&mut rui, |ui| {
+            self.side_panels(ui, right_w - 12.0, iw, ih);
+        });
+        ui.allocate_rect(area, Sense::hover());
+
+        if let Some(c) = self.picker.show(ui.ctx(), &self.recent) {
+            self.use_color(c);
+        }
+    }
+
+    fn tools_column(&mut self, ui: &mut Ui, r: Rect) {
+        let p = ui.painter();
+        let col = Rect::from_min_size(r.min + vec2(2.0, 2.0), vec2(r.width() - 4.0, (TOOLS.len() as f32) * 60.0 + 100.0));
+        theme::notched_fill(p, Rect::from_min_max(col.min - vec2(2.0, 2.0), col.max + vec2(2.0, 6.0)), theme::NOTCH_MD + 2.0, theme::EDGE);
+        theme::notched_fill(p, col.translate(vec2(0.0, 4.0)), theme::NOTCH_MD, theme::BLOCK_SHADOW);
+        theme::notched_fill(p, col, theme::NOTCH_MD, theme::SURFACE_1);
+        for (i, name) in TOOLS.iter().enumerate() {
+            let b = Rect::from_center_size(pos2(col.center().x, col.min.y + 34.0 + i as f32 * 60.0), vec2(48.0, 48.0));
+            let resp = ui.interact(b, ui.scope_id().with(("tool", i)), Sense::click()).on_hover_text(*name);
+            let on = self.tool == i;
+            let p = ui.painter();
+            theme::notched_fill(p, b.translate(vec2(0.0, 2.0)), theme::NOTCH_SM, theme::EDGE);
+            let fill = if on { theme::ACCENT } else if resp.hovered() { theme::SURFACE_3 } else { theme::SURFACE_2 };
+            theme::notched_fill(p, b, theme::NOTCH_SM, fill);
+            paint_icon(p, b.center(), TOOL_ICONS[i], if on { theme::ON_ACCENT } else { theme::INK }, if on { theme::ACCENT_TEXT } else { theme::INK_MUTED });
+            if resp.clicked() {
+                self.tool = i;
+            }
+        }
+        // 현재 색 (누르면 색 선택 창)
+        let sw = Rect::from_center_size(pos2(col.center().x, col.min.y + 34.0 + TOOLS.len() as f32 * 60.0 + 12.0), vec2(48.0, 48.0));
+        let resp = ui.interact(sw, ui.scope_id().with("swatch"), Sense::click()).on_hover_text("색 선택");
+        let p = ui.painter();
+        theme::notched_fill(p, sw.translate(vec2(0.0, 2.0)), theme::NOTCH_SM, theme::EDGE);
+        theme::checker(p, sw, 8.0);
+        theme::notched_fill(p, sw, theme::NOTCH_SM, self.color);
+        if resp.hovered() {
+            p.rect_stroke(sw.expand(2.0), 0.0, (2.0, theme::FOCUS), egui::StrokeKind::Outside);
+        }
+        if resp.clicked() {
+            self.picker.open_with(self.color);
+        }
+    }
+
+    fn canvas(&mut self, ui: &mut Ui, area: Rect, iw: u32, ih: u32) {
+        let (x0, y0, w, h) = self.region();
+        let fit = ((area.width().min(area.height() - 40.0)) / w.max(h) as f32).floor().clamp(1.0, 48.0);
+        if self.zoom <= 0.0 {
+            self.zoom = fit;
+        }
+        let size = vec2(w as f32 * self.zoom, h as f32 * self.zoom);
+        let rect = Rect::from_center_size(pos2(area.center().x, area.min.y + (area.height() - 30.0) / 2.0), size);
+        let resp = ui.interact(rect, ui.scope_id().with("canvas"), Sense::click_and_drag());
+        let p = ui.painter_at(area);
+        theme::checker(&p, rect, (self.zoom * 4.0).clamp(6.0, 16.0));
+        let uv = Rect::from_min_max(pos2(x0 as f32 / iw as f32, y0 as f32 / ih as f32), pos2((x0 + w) as f32 / iw as f32, (y0 + h) as f32 / ih as f32));
+        p.image(self.tex.as_ref().unwrap().id(), rect, uv, Color32::WHITE);
+        p.rect_stroke(rect, 0.0, (1.0, theme::LINE_STRONG), egui::StrokeKind::Outside);
+        if self.grid && self.zoom >= 6.0 {
+            for i in 1..w {
+                let x = rect.min.x + i as f32 * self.zoom;
+                p.line_segment([pos2(x, rect.min.y), pos2(x, rect.max.y)], (1.0, theme::GRID_LINE));
+            }
+            for i in 1..h {
+                let yy = rect.min.y + i as f32 * self.zoom;
+                p.line_segment([pos2(rect.min.x, yy), pos2(rect.max.x, yy)], (1.0, theme::GRID_LINE));
+            }
+        }
+        self.hover = resp
+            .hover_pos()
+            .map(|pos| (((pos.x - rect.min.x) / self.zoom) as u32, ((pos.y - rect.min.y) / self.zoom) as u32))
+            .filter(|(x, y)| *x < w && *y < h);
+        if let Some((hx, hy)) = self.hover {
+            let cell = Rect::from_min_size(pos2(rect.min.x + hx as f32 * self.zoom, rect.min.y + hy as f32 * self.zoom), vec2(self.zoom, self.zoom));
+            p.rect_stroke(cell, 0.0, (1.0, theme::FOCUS), egui::StrokeKind::Inside);
+        }
+        if resp.is_pointer_button_down_on() && !self.picker.open {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let (px, py) = (((pos.x - rect.min.x) / self.zoom) as i64, ((pos.y - rect.min.y) / self.zoom) as i64);
+                if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
+                    if !self.stroke {
+                        if self.tool != 3 {
+                            self.push_undo(TOOLS[self.tool]);
+                            self.use_color(self.color);
                         }
-                    }
-                } else {
-                    self.stroke = false;
-                }
-                // 휠로 확대
-                if resp.hovered() {
-                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                    if scroll.abs() > 0.5 {
-                        self.zoom = (self.zoom + scroll.signum()).clamp(1.0, 64.0);
+                        self.stroke = true;
+                        self.apply_tool(px as u32, py as u32);
+                    } else if self.tool <= 1 {
+                        self.apply_tool(px as u32, py as u32);
                     }
                 }
-                ui.horizontal(|ui| {
-                    theme::muted(ui, match self.hover {
-                        Some((x, y)) => format!("x {x}, y {y}"),
-                        None => format!("{w}×{h} · {:.0}배", self.zoom),
-                    });
+            }
+        } else {
+            self.stroke = false;
+        }
+        if ui.rect_contains_pointer(area) && !self.picker.open {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.5 {
+                self.zoom = (self.zoom + scroll.signum()).clamp(1.0, 64.0);
+            }
+        }
+        let info = match self.hover {
+            Some((x, y)) => format!("x {x}, y {y}   ·   {w}×{h}   ·   {:.0}배", self.zoom),
+            None => format!("{w}×{h}   ·   {:.0}배", self.zoom),
+        };
+        theme::shadow_text(&p, pos2(area.min.x + 4.0, area.max.y - 14.0), egui::Align2::LEFT_CENTER, &info, theme::font_small(), theme::INK_MUTED);
+    }
+
+    fn side_panels(&mut self, ui: &mut Ui, width: f32, iw: u32, ih: u32) {
+        let frames = self.frames();
+        let tex_id = self.tex.as_ref().unwrap().id();
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        let t = ui.input(|i| i.time);
+        // 미리보기
+        theme::panel(ui, width, |ui| {
+            theme::section(ui, "미리보기");
+            let w = ui.available_width();
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(112.0, 112.0), Sense::hover());
+                theme::checker(ui.painter(), r, 8.0);
+                let shown = if self.playing && frames > 1 { ((t * 20.0 / self.frametime.max(1.0) as f64) as u32) % frames } else { self.frame as u32 };
+                let uv = Rect::from_min_max(pos2(0.0, shown as f32 / frames as f32), pos2(1.0, (shown + 1) as f32 / frames as f32));
+                ui.painter().image(tex_id, r, uv, Color32::WHITE);
+                ui.vertical(|ui| {
+                    let fw = iw;
+                    let fh = if frames > 1 { iw } else { ih };
+                    ui.label(egui::RichText::new(format!("W  {fw}")).font(theme::font_code()));
+                    ui.label(egui::RichText::new(format!("H  {fh}")).font(theme::font_code()));
+                    ui.label(egui::RichText::new(format!("프레임  {frames}")).font(theme::font_code()));
                 });
             });
+            ui.add_space(theme::SPACE_3);
+            ui.horizontal(|ui| {
+                if theme::mini_button(ui, "−", false).clicked() {
+                    self.zoom = (self.zoom - 1.0).max(1.0);
+                }
+                theme::slider(ui, &mut self.zoom, 1.0..=64.0, w - 120.0);
+                if theme::mini_button(ui, "+", false).clicked() {
+                    self.zoom = (self.zoom + 1.0).min(64.0);
+                }
+                ui.label(egui::RichText::new(format!("{:.0}배", self.zoom.round())).font(theme::font_small()));
+            });
+            self.zoom = self.zoom.round();
+        });
+        ui.add_space(theme::SPACE_3);
 
-            // 오른쪽: 색과 프레임
-            ui.vertical(|ui| {
-                ui.set_width(220.0);
-                theme::setting_row(ui, "색", |ui| {
-                    ui.color_edit_button_srgba(&mut self.color);
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                    let recent = self.recent.clone();
-                    for c in recent {
-                        let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
-                        theme::checker(ui.painter(), r, 5.0);
-                        ui.painter().rect_filled(r, 0.0, c);
-                        ui.painter().rect_stroke(r, 0.0, (1.0, theme::LINE_STRONG), egui::StrokeKind::Inside);
-                        if resp.clicked() {
-                            self.color = c;
-                        }
-                    }
-                });
-                ui.add_space(theme::SPACE_5);
-                let frames = self.frames();
-                theme::setting_row(ui, "프레임", |ui| {
-                    ui.label(format!("{} / {}", self.frame + 1, frames));
-                });
-                ui.horizontal_wrapped(|ui| {
-                    for f in 0..frames as usize {
-                        if theme::mini_button(ui, &(f + 1).to_string(), self.frame == f).clicked() {
-                            self.frame = f;
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if theme::mini_button(ui, "+ 프레임 추가", false).clicked() {
-                        self.add_frame();
-                    }
-                    if ui.add_enabled_ui(frames > 1, |ui| theme::mini_button(ui, "× 삭제", false)).inner.clicked() {
+        // 프레임 (레이어 자리)
+        theme::panel(ui, width, |ui| {
+            theme::section(ui, "프레임");
+            let w = ui.available_width();
+            for f in 0..frames as usize {
+                let (row, resp) = ui.allocate_exact_size(vec2(w, 44.0), Sense::click());
+                let on = self.frame == f;
+                let p = ui.painter();
+                if on {
+                    theme::notched_fill(p, row, theme::NOTCH_SM, theme::ACCENT);
+                } else if resp.hovered() {
+                    theme::notched_fill(p, row, theme::NOTCH_SM, theme::SURFACE_3);
+                }
+                let thumb = Rect::from_min_size(pos2(row.min.x + 6.0, row.min.y + 6.0), vec2(32.0, 32.0));
+                theme::checker(p, thumb, 4.0);
+                let uv = Rect::from_min_max(pos2(0.0, f as f32 / frames as f32), pos2(1.0, (f + 1) as f32 / frames as f32));
+                p.image(tex_id, thumb, uv, Color32::WHITE);
+                theme::shadow_text(p, pos2(thumb.max.x + 12.0, row.center().y), egui::Align2::LEFT_CENTER, &format!("프레임 {}", f + 1), theme::font_body(), if on { theme::ON_ACCENT } else { theme::INK });
+                if resp.clicked() {
+                    self.frame = f;
+                }
+            }
+            ui.add_space(theme::SPACE_2);
+            ui.horizontal(|ui| {
+                if theme::mini_button(ui, "+ 프레임 추가", false).clicked() {
+                    self.add_frame();
+                }
+                ui.add_enabled_ui(frames > 1, |ui| {
+                    if theme::mini_button(ui, "× 삭제", false).clicked() {
                         self.delete_frame();
                     }
                 });
-                if frames > 1 {
-                    ui.add_space(theme::SPACE_3);
-                    theme::setting_row(ui, "애니메이션", |ui| {
-                        theme::checkbox(ui, &mut self.anim);
-                    });
-                    theme::setting_row(ui, "프레임 시간", |ui| {
-                        ui.label(format!("{:.0}틱", self.frametime));
-                    });
-                    theme::slider(ui, &mut self.frametime, 1.0..=40.0, 200.0);
-                    theme::setting_row(ui, "부드럽게(interpolate)", |ui| {
-                        theme::checkbox(ui, &mut self.interpolate);
-                    });
-                    // 미리보기
-                    ui.horizontal(|ui| {
-                        if theme::mini_button(ui, if self.playing { "■ 정지" } else { "▶ 재생" }, self.playing).clicked() {
-                            self.playing = !self.playing;
-                        }
-                    });
-                    let t = ui.input(|i| i.time);
-                    let shown = if self.playing { ((t * 20.0 / self.frametime.max(1.0) as f64) as u32) % frames } else { self.frame as u32 };
-                    let (r, _) = ui.allocate_exact_size(vec2(96.0, 96.0), Sense::hover());
-                    theme::checker(ui.painter(), r, 8.0);
-                    let uv = Rect::from_min_max(pos2(0.0, shown as f32 / frames as f32), pos2(1.0, (shown + 1) as f32 / frames as f32));
-                    ui.painter().image(self.tex.as_ref().unwrap().id(), r, uv, Color32::WHITE);
-                    if self.playing {
-                        ui.ctx().request_repaint();
-                    }
-                    if self.anim {
-                        theme::muted(ui, "저장하면 .png.mcmeta 가 함께 만들어집니다.");
-                    } else {
-                        theme::muted(ui, "애니메이션을 켜야 게임에서 프레임이 재생됩니다.");
-                    }
-                } else {
-                    theme::muted(ui, "프레임을 추가하면 텍스처 애니메이션을 만들 수 있습니다.");
-                }
             });
+            if frames > 1 {
+                ui.add_space(theme::SPACE_3);
+                theme::setting_row(ui, "애니메이션", |ui| {
+                    theme::checkbox(ui, &mut self.anim);
+                });
+                theme::setting_row(ui, "프레임 시간", |ui| {
+                    ui.label(format!("{:.0}틱", self.frametime));
+                });
+                theme::slider(ui, &mut self.frametime, 1.0..=40.0, w - 8.0);
+                theme::setting_row(ui, "부드럽게", |ui| {
+                    theme::checkbox(ui, &mut self.interpolate);
+                });
+                if theme::mini_button(ui, if self.playing { "■ 정지" } else { "▶ 재생" }, self.playing).clicked() {
+                    self.playing = !self.playing;
+                }
+            }
         });
+        ui.add_space(theme::SPACE_3);
+
+        // 히스토리: 누르면 그 단계로 되돌아간다
+        theme::panel(ui, width, |ui| {
+            theme::section(ui, "히스토리");
+            let w = ui.available_width();
+            let mut goto: Option<i64> = None;
+            let n_undo = self.undo.len();
+            let labels: Vec<(String, bool)> = std::iter::once(("열기".to_string(), true))
+                .chain(self.undo.iter().map(|(l, _)| (l.clone(), true)))
+                .chain(self.redo.iter().rev().map(|(l, _)| (l.clone(), false)))
+                .collect();
+            // labels[0] = 처음 상태, labels[k] = k 번째 작업 후 (k <= n_undo 이면 적용됨)
+            for (k, (label, applied)) in labels.iter().enumerate() {
+                let (row, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
+                let current = k == n_undo;
+                let p = ui.painter();
+                if current {
+                    theme::notched_fill(p, row, theme::NOTCH_SM, theme::ACCENT);
+                } else if resp.hovered() {
+                    theme::notched_fill(p, row, theme::NOTCH_SM, theme::SURFACE_3);
+                }
+                let color = if current { theme::ON_ACCENT } else if *applied { theme::INK } else { theme::INK_MUTED };
+                theme::shadow_text(p, pos2(row.min.x + 10.0, row.center().y), egui::Align2::LEFT_CENTER, label, theme::font_body(), color);
+                if resp.clicked() {
+                    goto = Some(k as i64);
+                }
+            }
+            if let Some(k) = goto {
+                while (self.undo.len() as i64) > k {
+                    self.undo();
+                }
+                while (self.undo.len() as i64) < k && !self.redo.is_empty() {
+                    self.redo();
+                }
+            }
+        });
+    }
+}
+
+/// 8×8 도구 아이콘: X = 진한 색, O = 보조 색
+const TOOL_ICONS: [[&str; 8]; 4] = [
+    ["......XX", ".....XOX", "....XOX.", "...XOX..", "..XOX...", ".XOX....", "XXX.....", "XX......"],
+    ["........", "....XXXX", "...XOOOX", "..XOOOX.", ".XXXXX..", "XOOOX...", "XXXX....", "........"],
+    ["..XX....", ".X..X...", "XXXXXX..", "XOOOOX.X", "XOOOOXXX", ".XOOX..X", "..XX....", "........"],
+    [".....XX.", "....XXXX", "...XXXX.", "..XOX...", ".XOX....", "XOX.....", "XX......", "X......."],
+];
+
+fn paint_icon(p: &egui::Painter, center: egui::Pos2, icon: [&str; 8], ink: Color32, sub: Color32) {
+    let s = 4.0;
+    let origin = center - vec2(16.0, 16.0);
+    for (y, row) in icon.iter().enumerate() {
+        for (x, ch) in row.chars().enumerate() {
+            let c = match ch {
+                'X' => ink,
+                'O' => sub,
+                _ => continue,
+            };
+            p.rect_filled(Rect::from_min_size(origin + vec2(x as f32 * s, y as f32 * s), vec2(s, s)), 0.0, c);
+        }
     }
 }
 

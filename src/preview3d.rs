@@ -22,6 +22,8 @@ pub struct Model {
     pub faces: Vec<Face>,
     /// elements 가 없고 layer0 만 있는 평면 아이템
     pub flat: Option<String>,
+    /// 모델의 대표 텍스처 (특수 렌더러 아이템의 대체 아이콘)
+    pub particle: Option<String>,
 }
 
 /// "minecraft:block/stone" / "block/stone" → "assets/minecraft/textures/block/stone.png"
@@ -74,13 +76,14 @@ pub fn build(model: &Value, load: &dyn Fn(&str) -> Option<Value>) -> Model {
         }
         None
     };
+    let particle = textures.get("particle").and_then(|v| v.as_str()).and_then(&resolve);
     let Some(elements) = elements else {
         let flat = if generated || textures.contains_key("layer0") {
             textures.get("layer0").and_then(|v| v.as_str()).and_then(&resolve)
         } else {
             None
         };
-        return Model { faces: vec![], flat };
+        return Model { faces: vec![], flat, particle };
     };
     let mut faces = Vec::new();
     for e in &elements {
@@ -133,7 +136,7 @@ pub fn build(model: &Value, load: &dyn Fn(&str) -> Option<Value>) -> Model {
             faces.push(Face { corners: corners.map(rotate), uv, tex, shade });
         }
     }
-    Model { faces, flat: None }
+    Model { faces, flat: None, particle }
 }
 
 /// 팩/바닐라에서 읽은 텍스처 캐시 (경로 → 핸들, 원본 크기)

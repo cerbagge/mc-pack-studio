@@ -138,12 +138,11 @@ impl NbtView {
     pub fn ui(&mut self, ui: &mut Ui) -> Option<Res<String>> {
         let mut result = None;
         let Some(root) = self.root.as_mut() else {
-            theme::muted(ui, "level.dat 이나 playerdata/<UUID>.dat 파일을 여십시오.");
             return None;
         };
         let mut actions = Vec::new();
         let filter = self.filter.to_lowercase();
-        egui::ScrollArea::both().auto_shrink([false, false]).max_height(ui.available_height() - 60.0).show(ui, |ui| {
+        egui::ScrollArea::both().id_salt("scroll-nbt").auto_shrink([false, false]).max_height(ui.available_height() - 60.0).show(ui, |ui| {
             node(ui, "(root)", root, "", &filter, &mut self.edits, &mut self.dirty, &mut actions);
         });
         for a in actions {
@@ -177,7 +176,9 @@ impl NbtView {
                     }));
                 }
             });
-            theme::muted(ui, if self.dirty { "수정됨 · 저장 전에 게임에서 월드를 닫으십시오. 저장 시 .bak 백업을 만듭니다." } else { "수정 사항 없음" });
+            if self.dirty {
+                theme::chip(ui, "수정됨", theme::GOLD);
+            }
         });
         result
     }

@@ -3,6 +3,7 @@
 
 mod app;
 mod cem;
+mod colorpick;
 mod give;
 mod model;
 mod nbt;
