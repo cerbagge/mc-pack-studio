@@ -1,6 +1,6 @@
 # 마크 팩 스튜디오 (MC Pack Studio)
 
-마인크래프트 **Java Edition** 리소스팩을 만드는 Windows 데스크톱 도구입니다. (v1.3.3, Rust + egui)
+마인크래프트 **Java Edition** 리소스팩을 만드는 Windows 데스크톱 도구입니다. (v1.3.4, Rust + egui)
 
 ## 기능
 

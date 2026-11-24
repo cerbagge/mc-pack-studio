@@ -549,7 +549,8 @@ const TOOL_ICONS: [[&str; 8]; 4] = [
     ["......XX", ".....XOX", "....XOX.", "...XOX..", "..XOX...", ".XOX....", "XXX.....", "XX......"],
     ["........", "....XXXX", "...XOOOX", "..XOOOX.", ".XXXXX..", "XOOOX...", "XXXX....", "........"],
     ["..XX....", ".X..X...", "XXXXXX..", "XOOOOX.X", "XOOOOXXX", ".XOOX..X", "..XX....", "........"],
-    [".....XX.", "....XXXX", "...XXXX.", "..XOX...", ".XOX....", "XOX.....", "XX......", "X......."],
+    // 스포이트: 위쪽 큰 고무 꼭지 + 가는 유리관 (연필과 구별되게)
+    [".....XX.", "....XXXX", "...XXXXX", "..XXXXX.", "...OXX..", "..O.....", ".O......", "O......."],
 ];
 
 fn paint_icon(p: &egui::Painter, center: egui::Pos2, icon: [&str; 8], ink: Color32, sub: Color32) {
