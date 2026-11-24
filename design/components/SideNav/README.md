@@ -4,5 +4,5 @@ SideNav 는 왼쪽 사이드바의 카테고리 블록 목록입니다 (키트�
 - 순서: 아이템 목록(첫 화면) → 팩 정보 → 3D 모델 → 픽셀 편집 → 몹 애니메이션 → 아이템 꾸미기 → NBT 편집.
 - 바탕 `surface-1`, 너비 `sidebar-width`, 위아래 여백 `space-7`, 좌우 여백 `space-6`, 버튼 사이 `space-6`.
 - 맨 위에 앱 이름을 `display` 로 둡니다. 키트의 로고 이미지는 쓰지 않습니다.
-- 현재 카테고리는 `accent` 블록 + `on-accent` 라벨 + 점 무늬, 나머지는 `surface-2` 블록 + `ink-muted` 라벨입니다.
+- 현재 카테고리는 `accent` 블록 + `on-accent` 라벨, 나머지는 `surface-2` 블록 + `ink-muted` 라벨입니다.
 - 라벨은 `label`(15px 700), 아이콘 자리 14px 는 왼쪽에 둡니다(현재 비움).

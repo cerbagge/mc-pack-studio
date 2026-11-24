@@ -178,20 +178,6 @@ fn bevel(p: &egui::Painter, r: Rect, n: f32) {
     p.rect_filled(Rect::from_min_max(pos2(r.max.x - n, r.max.y - n), pos2(r.max.x - s, r.max.y - s)), 0.0, BEVEL_DARK);
 }
 
-/// 선택된 블록의 점 무늬 (고정 시드)
-fn speckle(p: &egui::Painter, r: Rect) {
-    let mut seed: u32 = 0x9e37_79b9 ^ (r.width() as u32).wrapping_mul(31);
-    let count = ((r.width() * r.height()) / 90.0) as usize;
-    for _ in 0..count {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        let x = r.min.x + 4.0 + (seed % (r.width().max(9.0) as u32 - 8)) as f32;
-        let y = r.min.y + 4.0 + ((seed >> 12) % (r.height().max(9.0) as u32 - 8)) as f32;
-        p.rect_filled(Rect::from_min_size(pos2(x.floor(), y.floor()), vec2(2.0, 2.0)), 0.0, white_a(0x1f));
-    }
-}
-
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
     Normal,
@@ -199,7 +185,7 @@ pub enum Kind {
     Danger,
 }
 
-/// 디자인 시스템의 "블록": 바깥 2px edge, 4px 그림자, 채움, 안쪽 하이라이트, (선택 시) 점 무늬.
+/// 디자인 시스템의 "블록": 바깥 2px edge, 4px 그림자, 채움, 안쪽 하이라이트.
 pub fn paint_block(p: &egui::Painter, r: Rect, kind: Kind, hovered: bool, pressed: bool) {
     let r = if pressed { r.translate(vec2(0.0, 2.0)) } else { r };
     let drop_h = if pressed { 2.0 } else { 4.0 };
@@ -214,9 +200,6 @@ pub fn paint_block(p: &egui::Painter, r: Rect, kind: Kind, hovered: bool, presse
     notched_fill(p, outer, NOTCH_MD + 2.0, EDGE);
     notched_fill(p, r.translate(vec2(0.0, drop_h)), NOTCH_MD, drop);
     notched_fill(p, r, NOTCH_MD, fill);
-    if kind == Kind::On {
-        speckle(p, r);
-    }
     bevel(p, r, NOTCH_MD);
 }
 

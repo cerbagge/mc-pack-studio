@@ -20,7 +20,7 @@ MC Pack Studio 는 마인크래프트 Java Edition 리소스팩을 만드는 데
 3. 안쪽 하이라이트: 위·왼쪽 안쪽 2px 에 `bevel-light`, 아래·오른쪽 안쪽 2px 에 `bevel-dark`.
 4. 바깥 테두리: 2px `edge`.
 5. 그림자: 같은 모양을 4px 아래에 깔고, 비선택은 `block-shadow`, 선택은 `accent-shadow` 로 채웁니다.
-6. 선택된 블록에는 밝은 점 무늬를 12% 로 얹습니다(키트의 pattern). 앱에서는 고정 시드로 생성한 점 무늬를 씁니다.
+6. 선택된 블록은 점 무늬 없이 `accent` 단색으로 채웁니다.
 
 작은 컨트롤(체크박스 14px, 토글 24×14, 선택지, 키 칩)은 `notch-sm`(2px) 모서리에 `shadow-control` 만 씁니다. 바깥 테두리와 하이라이트는 없습니다.
 
