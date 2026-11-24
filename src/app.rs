@@ -54,6 +54,9 @@ pub struct App {
     lists: [Vec<String>; 4],
     selected: Option<(usize, String)>,
     icons: HashMap<String, Model>,
+    /// 한국어 이름표 (ko_kr.json) 와 읽어 온 에셋 색인 id
+    ko: HashMap<String, String>,
+    ko_src: Option<String>,
     // 3D 모델
     target_kind: usize,
     target: String,
@@ -98,7 +101,7 @@ impl App {
             use_custom_fmt: false,
             custom_fmt: String::new(),
             pack: None,
-            pack_desc: "MC Pack Studio 로 만든 리소스팩".into(),
+            pack_desc: "마크 팩 스튜디오로 만든 리소스팩".into(),
             jars,
             vanilla: None,
             status: None,
@@ -108,6 +111,8 @@ impl App {
             lists: Default::default(),
             selected: None,
             icons: HashMap::new(),
+            ko: HashMap::new(),
+            ko_src: None,
             target_kind: 0,
             target: String::new(),
             imported: None,
@@ -186,9 +191,31 @@ impl App {
             }
             Err(e) => self.fail(format!("오류: {e}")),
         }
+        match pack::korean_names(path) {
+            Some((map, idx)) => {
+                self.ko = map;
+                self.ko_src = Some(idx);
+            }
+            None => {
+                self.ko.clear();
+                self.ko_src = None;
+            }
+        }
         self.tex.clear();
         self.icons.clear();
         self.rebuild_lists();
+    }
+
+    /// 묶음별 번역 키로 한국어 이름을 찾는다
+    fn ko_name(&self, group: usize, name: &str) -> Option<&str> {
+        let last = name.rsplit('/').next().unwrap_or(name);
+        let keys: Vec<String> = match group {
+            0 => vec![format!("block.minecraft.{name}")],
+            1 => vec![format!("item.minecraft.{name}"), format!("block.minecraft.{name}")],
+            2 => vec![format!("entity.minecraft.{last}")],
+            _ => vec![format!("effect.minecraft.{name}")],
+        };
+        keys.iter().find_map(|k| self.ko.get(k)).map(|s| s.as_str())
     }
 
     fn rebuild_lists(&mut self) {
@@ -269,6 +296,16 @@ impl App {
     }
 }
 
+/// 칸 너비에 맞춰 최대 두 줄로 줄바꿈하고, 넘치면 … 을 붙인 가운데 정렬 글자
+fn two_line_label(p: &egui::Painter, text: &str, max_w: f32, color: egui::Color32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), egui::FontId::proportional(10.0), color, max_w);
+    job.wrap.max_rows = 2;
+    // 띄어쓰기에서만 줄을 바꾼다 (단어 가운데에서 끊지 않음)
+    job.wrap.break_anywhere = false;
+    job.halign = egui::Align::Center;
+    p.layout_job(job)
+}
+
 /// items/*.json 정의 안에서 첫 번째 모델 참조를 찾는다
 fn first_model_ref(v: &Value) -> Option<String> {
     match v {
@@ -319,7 +356,7 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(theme::SURFACE_1).inner_margin(Margin { left: 24, right: 24, top: 36, bottom: 24 }))
             .show(ui, |ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-                theme::shadow_text(ui.painter(), r.center(), egui::Align2::CENTER_CENTER, "MC Pack Studio", theme::font_display(), theme::INK);
+                theme::shadow_text(ui.painter(), r.center(), egui::Align2::CENTER_CENTER, "마크 팩 스튜디오", theme::font_display(), theme::INK);
                 ui.add_space(theme::SPACE_7 - 8.0);
                 ui.spacing_mut().item_spacing.y = theme::SPACE_6 - 8.0;
                 for (cat, label) in CATS {
@@ -386,27 +423,36 @@ impl App {
         ui.add_space(theme::SPACE_3);
 
         let q = self.search.trim().to_lowercase();
-        let names: Vec<String> = self.lists[self.group].iter().filter(|n| q.is_empty() || n.contains(&q)).cloned().collect();
+        let group = self.group;
+        let names: Vec<String> = self.lists[group]
+            .iter()
+            .filter(|n| q.is_empty() || n.contains(&q) || self.ko_name(group, n).is_some_and(|k| k.to_lowercase().contains(&q)))
+            .cloned()
+            .collect();
+        match &self.ko_src {
+            Some(idx) => theme::muted(ui, format!("한국어 이름은 마인크래프트 에셋 색인 {idx} 의 ko_kr.json 에서 읽었습니다. 번역이 없는 항목은 ID 로 보입니다.")),
+            None => theme::muted(ui, "한국어 언어 파일을 찾지 못해 ID 로 보여 줍니다. 런처에서 그 버전을 한 번 실행하면 생깁니다."),
+        };
         let detail_h = if self.selected.is_some() { 70.0 } else { 0.0 };
-        let tile = 64.0;
+        let tile = 76.0;
+        let tile_h = 84.0; // 아이콘 + 이름 두 줄
         let gap = theme::SPACE_5;
         let cols = (((ui.available_width() + gap) / (tile + gap)).floor() as usize).max(1);
         let rows = names.len().div_ceil(cols);
-        let group = self.group;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .max_height(ui.available_height() - detail_h)
-            .show_rows(ui, tile + gap, rows, |ui, range| {
+            .show_rows(ui, tile_h + gap, rows, |ui, range| {
                 for row in range {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for name in names.iter().skip(row * cols).take(cols) {
-                            let (rect, resp) = ui.allocate_exact_size(vec2(tile, tile + gap - 2.0), Sense::click());
-                            let r = Rect::from_min_size(rect.min + vec2(2.0, 2.0), vec2(tile - 4.0, tile - 4.0));
+                            let (rect, resp) = ui.allocate_exact_size(vec2(tile, tile_h + gap - 2.0), Sense::click());
+                            let r = Rect::from_min_size(rect.min + vec2(2.0, 2.0), vec2(tile - 4.0, tile_h - 4.0));
                             let sel = self.selected.as_ref().is_some_and(|(g, n)| *g == group && n == name);
                             theme::paint_block(ui.painter(), r, if sel { Kind::On } else { Kind::Normal }, resp.hovered(), false);
                             let model = self.icon_model(group, name);
-                            let icon_rect = Rect::from_center_size(pos2(r.center().x, r.min.y + 24.0), vec2(34.0, 34.0));
+                            let icon_rect = Rect::from_center_size(pos2(r.center().x, r.min.y + 25.0), vec2(34.0, 34.0));
                             let (p, v) = (self.pack.as_ref(), self.vanilla.as_ref());
                             let ctx = ui.ctx().clone();
                             let tex = &mut self.tex;
@@ -414,9 +460,17 @@ impl App {
                             let painter = ui.painter().clone();
                             preview3d::paint(&painter, icon_rect, &model, 0.785, 0.52, &mut get);
                             let short = name.rsplit('/').next().unwrap_or(name);
-                            let label = if short.chars().count() > 11 { format!("{}…", short.chars().take(10).collect::<String>()) } else { short.to_string() };
-                            painter.text(pos2(r.center().x, r.max.y - 8.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(9.0), if sel { theme::ON_ACCENT } else { theme::INK_MUTED });
-                            let resp = resp.on_hover_text(name.as_str());
+                            let ko = self.ko_name(group, name).map(String::from);
+                            let color = if sel { theme::ON_ACCENT } else { theme::INK_MUTED };
+                            let galley = two_line_label(&painter, ko.as_deref().unwrap_or(short), r.width() - 6.0, color);
+                            let top = r.min.y + 46.0;
+                            // 가운데 정렬 galley 는 기준점이 글자 가운데에 있을 수 있으므로 rect 중심으로 맞춘다
+                            painter.galley(pos2(r.center().x - galley.rect.center().x, top), galley, color);
+                            let tip = match &ko {
+                                Some(k) => format!("{k} ({name})"),
+                                None => name.clone(),
+                            };
+                            let resp = resp.on_hover_text(tip);
                             if resp.clicked() {
                                 self.selected = Some((group, name.clone()));
                             }
@@ -427,8 +481,12 @@ impl App {
 
         if let Some((g, name)) = self.selected.clone() {
             ui.add_space(theme::SPACE_3);
+            let ko = self.ko_name(g, &name).map(String::from);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&name).font(theme::font_code()));
+                if let Some(k) = &ko {
+                    ui.label(RichText::new(k).font(theme::font_label()));
+                }
+                ui.label(RichText::new(&name).font(theme::font_code()).color(theme::INK_MUTED));
                 if g <= 1 && theme::block_button(ui, "3D 모델 적용", Kind::Normal, None).clicked() {
                     self.target_kind = g;
                     self.target = name.clone();
@@ -1006,8 +1064,13 @@ impl App {
             self.open_cards.insert("give-basic", open);
             if open {
                 theme::module_panel(ui, true, |ui| {
+                    let id = self.give.item.trim().trim_start_matches("minecraft:").to_string();
+                    let ko = self.ko_name(1, &id).map(String::from);
                     theme::setting_row(ui, "아이템 ID", |ui| {
                         theme::field(ui, &mut self.give.item, 240.0, true);
+                        if let Some(k) = ko {
+                            theme::muted(ui, k);
+                        }
                     });
                     theme::setting_row(ui, "개수", |ui| {
                         ui.add(egui::DragValue::new(&mut self.give.count).range(1..=99));

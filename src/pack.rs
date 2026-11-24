@@ -3,6 +3,7 @@
 use crate::versions::McVersion;
 use serde_json::{Value, json};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -171,6 +172,41 @@ impl Vanilla {
     }
 }
 
+/// 한국어 이름(ko_kr.json)을 런처가 내려받아 둔 에셋에서 읽는다.
+/// jar 버전의 에셋 색인이 없으면 PC 에 있는 가장 최신 색인을 쓴다. (이름표, 쓴 색인 id)
+pub fn korean_names(jar: &Path) -> Option<(HashMap<String, String>, String)> {
+    let versions_dir = jar.parent()?;
+    let mc = versions_dir.parent()?.parent()?;
+    let id = jar.file_stem()?.to_string_lossy().to_string();
+    let wanted = fs::read_to_string(versions_dir.join(format!("{id}.json")))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["assetIndex"]["id"].as_str().map(String::from));
+    let indexes = mc.join("assets/indexes");
+    let mut candidates: Vec<String> = fs::read_dir(&indexes)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".json").map(String::from))
+        .collect();
+    // 숫자 id 는 클수록 최신
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.parse::<u32>().unwrap_or(0)));
+    if let Some(w) = wanted {
+        candidates.retain(|c| *c != w);
+        candidates.insert(0, w);
+    }
+    for idx in candidates {
+        let Some(index) = fs::read_to_string(indexes.join(format!("{idx}.json"))).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else {
+            continue;
+        };
+        let Some(hash) = index["objects"]["minecraft/lang/ko_kr.json"]["hash"].as_str() else { continue };
+        let Ok(text) = fs::read_to_string(mc.join("assets/objects").join(&hash[..2]).join(hash)) else { continue };
+        if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&text) {
+            return Some((map, idx));
+        }
+    }
+    None
+}
+
 /// 팩 → 바닐라 jar 순서로 에셋을 찾는다.
 pub fn read_asset(pack: Option<&Pack>, vanilla: Option<&Vanilla>, rel: &str) -> Option<Vec<u8>> {
     pack.and_then(|p| p.read(rel)).or_else(|| vanilla.and_then(|v| v.read(rel)))
@@ -194,3 +230,26 @@ pub const CEM_ENTITIES: &[&str] = &[
     "zombie", "zombie_horse", "zombie_villager", "zombified_piglin", "chest", "ender_chest", "bed", "bell",
     "armor_stand", "player", "player_slim", "trident", "shield", "book", "banner", "sign", "head_player",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn korean_names_falls_back_to_newest_index() {
+        let mc = std::env::temp_dir().join(format!("mcps-lang-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&mc);
+        fs::create_dir_all(mc.join("versions/26.3")).unwrap();
+        fs::create_dir_all(mc.join("assets/indexes")).unwrap();
+        fs::create_dir_all(mc.join("assets/objects/ab")).unwrap();
+        // 26.3 은 색인 34 를 원하지만 PC 에는 5 와 17 만 있다
+        fs::write(mc.join("versions/26.3/26.3.json"), r#"{"assetIndex":{"id":"34"}}"#).unwrap();
+        fs::write(mc.join("assets/indexes/5.json"), r#"{"objects":{}}"#).unwrap();
+        fs::write(mc.join("assets/indexes/17.json"), r#"{"objects":{"minecraft/lang/ko_kr.json":{"hash":"abcdef"}}}"#).unwrap();
+        fs::write(mc.join("assets/objects/ab/abcdef"), r#"{"item.minecraft.diamond_sword":"다이아몬드 검"}"#).unwrap();
+        let (map, idx) = korean_names(&mc.join("versions/26.3/26.3.jar")).unwrap();
+        assert_eq!(idx, "17");
+        assert_eq!(map["item.minecraft.diamond_sword"], "다이아몬드 검");
+        let _ = fs::remove_dir_all(&mc);
+    }
+}
