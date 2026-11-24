@@ -1,0 +1,25 @@
+{
+  "v": 3,
+  "assetGroups": {},
+  "blobs": {},
+  "createdOnFiles": {
+    "at": "2026-11-24T09:30:00Z",
+    "v": 1
+  },
+  "docs": {
+    "readme": "project/README.md",
+    "sections": []
+  },
+  "groups": [],
+  "lastChange": {
+    "at": "2026-11-24T12:00:00Z",
+    "by": "Claude",
+    "note": "v2: Minecraft Hack GUI (4) 키트 스타일(계단형 블록, #3C8527)로 개정, ModuleCard·Controls·ItemGrid 추가",
+    "via": "Claude Code"
+  },
+  "layout": "files",
+  "libraries": [],
+  "namespace": "MCPackStudio",
+  "sections": {},
+  "title": "MC Pack Studio"
+}

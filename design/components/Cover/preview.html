@@ -1,0 +1,55 @@
+<!-- @dsCard height=300 -->
+<div class="cover">
+  <svg class="art" viewBox="0 0 960 300" width="960" height="300" aria-hidden="true">
+    <!--
+      blocks: accent 312×42 (block-height) with accent-shadow drop, surface-2 ×3 at 264/216/288×42 with block-shadow, gold 96×42, cyan 72×42, surface-deep panel 280×86; every corner a notch-md (4px) step
+      arrangement: a staggered stack of category-style blocks right of x=528, the selected accent block widest, with a surface-deep settings panel tucked under it like an opened module card
+      pattern: geometric, modular, pixel UI -> the kit's speckle as 32 square 2px dots (bevel-light) on a 12px pitch over the accent block, because selected blocks in this system carry that speckle
+      scales: block-height 42, gaps space-6 (24px) between rows, shadows 4px, notch-md 4px, dot pitch space-3 + space-1 (12px)
+    -->
+    <defs>
+      <path id="b312" d="M4 0H308V4H312V38H308V42H4V38H0V4H4Z"/>
+      <path id="b264" d="M4 0H260V4H264V38H260V42H4V38H0V4H4Z"/>
+      <path id="b216" d="M4 0H212V4H216V38H212V42H4V38H0V4H4Z"/>
+      <path id="b288" d="M4 0H284V4H288V38H284V42H4V38H0V4H4Z"/>
+      <path id="b96" d="M4 0H92V4H96V38H92V42H4V38H0V4H4Z"/>
+      <path id="b72" d="M4 0H68V4H72V38H68V42H4V38H0V4H4Z"/>
+      <path id="p280" d="M4 0H276V4H280V82H276V86H4V82H0V4H4Z"/>
+    </defs>
+    <g transform="translate(576 28)"><use href="#b264" class="drop-n" y="4"/><use href="#b264" class="n"/><use href="#b96" class="drop-n" x="288" y="4"/><use href="#b96" class="gold" x="288"/></g>
+    <g transform="translate(528 94)"><use href="#b312" class="drop-a" y="4"/><use href="#b312" class="accent"/></g>
+    <g transform="translate(544 132)"><use href="#p280" class="drop-d" y="4"/><use href="#p280" class="deep"/></g>
+    <g class="dots" transform="translate(540 104)">
+      <rect x="0" y="4" width="2" height="2"/><rect x="24" y="16" width="2" height="2"/><rect x="48" y="4" width="2" height="2"/><rect x="72" y="20" width="2" height="2"/>
+      <rect x="96" y="8" width="2" height="2"/><rect x="120" y="16" width="2" height="2"/><rect x="144" y="4" width="2" height="2"/><rect x="168" y="20" width="2" height="2"/>
+      <rect x="192" y="8" width="2" height="2"/><rect x="216" y="16" width="2" height="2"/><rect x="240" y="4" width="2" height="2"/><rect x="264" y="16" width="2" height="2"/>
+      <rect x="12" y="12" width="2" height="2"/><rect x="36" y="0" width="2" height="2"/><rect x="60" y="12" width="2" height="2"/><rect x="84" y="0" width="2" height="2"/>
+      <rect x="108" y="12" width="2" height="2"/><rect x="132" y="0" width="2" height="2"/><rect x="156" y="12" width="2" height="2"/><rect x="180" y="0" width="2" height="2"/>
+      <rect x="204" y="12" width="2" height="2"/><rect x="228" y="0" width="2" height="2"/><rect x="252" y="12" width="2" height="2"/><rect x="276" y="4" width="2" height="2"/>
+      <rect x="6" y="20" width="2" height="2"/><rect x="66" y="22" width="2" height="2"/><rect x="126" y="22" width="2" height="2"/><rect x="186" y="22" width="2" height="2"/>
+      <rect x="246" y="22" width="2" height="2"/><rect x="288" y="12" width="2" height="2"/><rect x="30" y="8" width="2" height="2"/><rect x="210" y="4" width="2" height="2"/>
+    </g>
+    <g transform="translate(600 248)"><use href="#b216" class="drop-n" y="4"/><use href="#b216" class="n"/><use href="#b72" class="drop-n" x="240" y="4"/><use href="#b72" class="cyan" x="240"/></g>
+    <g transform="translate(840 172)"><use href="#b96" class="drop-n" y="4"/><use href="#b96" class="n"/></g>
+  </svg>
+  <div class="name-block">
+    <div class="name">MC Pack<br>Studio</div>
+    <div class="tagline">텍스처와 모델을 블록처럼 쌓아 만드는 리소스팩 작업 도구</div>
+  </div>
+</div>
+<style>
+  .cover { position: relative; width: 960px; height: 300px; background: var(--surface-0); overflow: hidden; }
+  .art { position: absolute; inset: 0; }
+  .accent { fill: var(--accent); }
+  .drop-a { fill: var(--accent-shadow); }
+  .n { fill: var(--surface-2); }
+  .drop-n { fill: var(--block-shadow); }
+  .deep { fill: var(--surface-deep); }
+  .drop-d { fill: var(--accent-deep-shadow); }
+  .gold { fill: var(--gold); }
+  .cyan { fill: var(--cyan); }
+  .dots rect { fill: var(--bevel-light); }
+  .name-block { position: absolute; left: var(--space-6); bottom: var(--space-6); max-width: 440px; }
+  .name { font-family: var(--font-sans); font-weight: 700; font-size: 96px; line-height: 0.95; color: var(--ink); text-shadow: 0 4px 0 var(--edge); }
+  .tagline { margin-top: var(--space-4); font-family: var(--font-sans); font-size: 14px; line-height: 20px; color: var(--ink-muted); text-shadow: var(--shadow-text); }
+</style>

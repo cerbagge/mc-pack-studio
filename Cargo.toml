@@ -1,0 +1,20 @@
+[package]
+name = "mc-pack-studio"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+dirs = "7.0.0"
+eframe = "0.37.0"
+fastnbt = "2.6.3"
+flate2 = "1.1.11"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+zip = "9.8.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

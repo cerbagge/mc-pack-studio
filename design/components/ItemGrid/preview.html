@@ -1,0 +1,26 @@
+<!-- @dsCard group="Editors" height=300 subtitle="첫 화면: 묶음 선택 + jar 아이콘 격자 (예시 칸은 단색 도형)" -->
+<div class="mps-col" style="gap:14px">
+  <div style="display:flex;justify-content:space-between;align-items:center">
+    <div class="mps-seg" style="width:360px"><span class="mps-mini mps-shadowed">블록 626</span><span class="mps-mini mps-shadowed is-on">아이템 591</span><span class="mps-mini mps-shadowed">엔티티</span><span class="mps-mini mps-shadowed">효과 40</span></div>
+    <input class="mps-field" style="min-width:180px" placeholder="ID 검색">
+  </div>
+  <div id="grid" style="display:grid;grid-template-columns:repeat(auto-fill,64px);gap:16px"></div>
+  <span class="mps-small mps-muted">jar: 1.21.4.jar · 아이콘은 사용자의 클라이언트에서 읽습니다</span>
+</div>
+<script>
+const names = ['acacia_boat', 'amethyst_shard', 'apple', 'arrow', 'bow', 'bread', 'brick', 'bucket', 'carrot', 'clock', 'compass', 'diamond'];
+const hues = ['#8b5a2b', '#9a6ad6', '#c8312b', '#bdbdbd', '#7a4a1e', '#c9a04a', '#a5512d', '#c7c7c7', '#e08a1e', '#e0c040', '#9a9a9a', '#4fd1d9'];
+const grid = document.getElementById('grid');
+names.forEach((n, i) => {
+  const b = document.createElement('div');
+  b.className = 'mps-block' + (i === 11 ? ' is-on' : '');
+  b.style.cssText = 'width:64px;height:64px;min-height:0;padding:0;margin:0;flex-direction:column;justify-content:center;gap:2px';
+  const ic = document.createElement('div');
+  ic.style.cssText = 'width:24px;height:24px;background:' + hues[i];
+  const t = document.createElement('div');
+  t.className = 'mps-small';
+  t.style.cssText = 'font-size:9px;line-height:11px;max-width:58px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:400';
+  t.textContent = n;
+  b.appendChild(ic); b.appendChild(t); grid.appendChild(b);
+});
+</script>

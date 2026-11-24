@@ -1,0 +1,46 @@
+<!-- @dsCard group="Editors" height=260 subtitle="16×16 텍스처, 12배 확대" -->
+<div class="mps-row" style="background:var(--surface-0);align-items:flex-start">
+  <canvas id="c" width="192" height="192" aria-label="픽셀 캔버스 예시"></canvas>
+  <div class="mps-col" style="padding:0">
+    <div id="pal" style="display:grid;grid-template-columns:repeat(4,20px);gap:4px"></div>
+    <span class="mps-small mps-muted">x 6, y 3</span>
+  </div>
+</div>
+<script>
+const cs = getComputedStyle(document.documentElement);
+const v = n => cs.getPropertyValue(n).trim();
+const ctx = document.getElementById('c').getContext('2d');
+const S = 12;
+for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
+  ctx.fillStyle = (x + y) % 2 ? v('--checker-b') : v('--checker-a');
+  ctx.fillRect(x * 6, y * 6, 6, 6);
+}
+// 예시용 단순 보석 도형 (게임 텍스처 아님)
+const P = ['#2d6b8f', '#4fb3d9', '#9be3f2', '#e8fbff'];
+const art = [
+  '......1111......', '.....122221.....', '....12233221....', '...1223333221...',
+  '..122333333221..', '.12233333333221.', '1223333333333221', '1222333333332221',
+  '.12223333332221.', '..122233332221..', '...1222332221...', '....12222221....',
+  '.....122221.....', '......1221......', '.......11.......', '................'
+];
+art.forEach((row, y) => row.split('').forEach((ch, x) => {
+  if (ch !== '.') { ctx.fillStyle = P[Number(ch)]; ctx.fillRect(x * S, y * S, S, S); }
+}));
+ctx.fillStyle = P[3];
+ctx.fillRect(6 * S, 3 * S, S, S);
+ctx.strokeStyle = v('--grid-line');
+ctx.lineWidth = 1;
+for (let i = 1; i < 16; i++) {
+  ctx.beginPath();
+  ctx.moveTo(i * S + 0.5, 0); ctx.lineTo(i * S + 0.5, 192);
+  ctx.moveTo(0, i * S + 0.5); ctx.lineTo(192, i * S + 0.5);
+  ctx.stroke();
+}
+const pal = document.getElementById('pal');
+P.concat(['#000000', '#ffffff', '#7a4a1e', '#c23b22']).forEach(c => {
+  const d = document.createElement('div');
+  d.style.width = '20px'; d.style.height = '20px'; d.style.background = c;
+  d.style.border = '1px solid var(--line-strong)';
+  pal.appendChild(d);
+});
+</script>

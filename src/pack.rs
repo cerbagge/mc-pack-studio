@@ -1,0 +1,196 @@
+//! 리소스팩 폴더 읽기/쓰기와 바닐라 클라이언트 jar 조회.
+
+use crate::versions::McVersion;
+use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+pub type Res<T> = Result<T, String>;
+
+pub fn err<E: std::fmt::Display>(ctx: &str) -> impl FnOnce(E) -> String + '_ {
+    move |e| format!("{ctx}: {e}")
+}
+
+pub struct Pack {
+    pub root: PathBuf,
+}
+
+impl Pack {
+    pub fn create(root: &Path, description: &str, ver: &McVersion, fmt: (u32, u32)) -> Res<Pack> {
+        fs::create_dir_all(root.join("assets/minecraft")).map_err(err("폴더 생성 실패"))?;
+        let pack = Pack { root: root.to_path_buf() };
+        pack.write_mcmeta(description, ver, fmt)?;
+        Ok(pack)
+    }
+
+    /// 기존 팩 폴더를 연다. pack.mcmeta 의 (설명, 포맷 major) 를 함께 돌려준다.
+    pub fn open(root: &Path) -> Res<(Pack, String, Option<u32>)> {
+        let text = fs::read_to_string(root.join("pack.mcmeta")).map_err(err("pack.mcmeta 를 찾을 수 없습니다"))?;
+        let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(err("pack.mcmeta 파싱 실패"))?;
+        let p = &v["pack"];
+        let desc = match &p["description"] {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let fmt = p["pack_format"]
+            .as_u64()
+            .or_else(|| p["max_format"].as_u64())
+            .or_else(|| p["max_format"][0].as_u64())
+            .map(|n| n as u32);
+        Ok((Pack { root: root.to_path_buf() }, desc, fmt))
+    }
+
+    pub fn write_mcmeta(&self, description: &str, ver: &McVersion, fmt: (u32, u32)) -> Res<()> {
+        let mut pack = json!({ "description": description });
+        if ver.min_max_format() {
+            let f = if fmt.1 == 0 { json!(fmt.0) } else { json!([fmt.0, fmt.1]) };
+            pack["min_format"] = f.clone();
+            pack["max_format"] = f;
+        } else {
+            pack["pack_format"] = json!(fmt.0);
+        }
+        self.write_json("pack.mcmeta", &json!({ "pack": pack }))
+    }
+
+    pub fn path(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+
+    pub fn write(&self, rel: &str, bytes: &[u8]) -> Res<()> {
+        let p = self.path(rel);
+        if let Some(dir) = p.parent() {
+            fs::create_dir_all(dir).map_err(err("폴더 생성 실패"))?;
+        }
+        fs::write(&p, bytes).map_err(err(&format!("{rel} 저장 실패")))
+    }
+
+    pub fn write_json(&self, rel: &str, v: &Value) -> Res<()> {
+        self.write(rel, serde_json::to_string_pretty(v).unwrap().as_bytes())
+    }
+
+    pub fn read(&self, rel: &str) -> Option<Vec<u8>> {
+        fs::read(self.path(rel)).ok()
+    }
+
+    pub fn remove(&self, rel: &str) {
+        let _ = fs::remove_file(self.path(rel));
+    }
+
+    pub fn export_zip(&self, out: &Path) -> Res<usize> {
+        let mut files = Vec::new();
+        walk(&self.root, &self.root, &mut files);
+        let f = fs::File::create(out).map_err(err("zip 생성 실패"))?;
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for rel in &files {
+            zw.start_file(rel.as_str(), opts).map_err(err("zip 쓰기 실패"))?;
+            zw.write_all(&fs::read(self.root.join(rel)).map_err(err("파일 읽기 실패"))?)
+                .map_err(err("zip 쓰기 실패"))?;
+        }
+        zw.finish().map_err(err("zip 마무리 실패"))?;
+        Ok(files.len())
+    }
+}
+
+fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            walk(root, &p, out);
+        } else if let Ok(rel) = p.strip_prefix(root) {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+// ───────────────────────── 바닐라 jar ─────────────────────────
+
+pub fn minecraft_dir() -> Option<PathBuf> {
+    let d = dirs::config_dir()?.join(".minecraft");
+    d.exists().then_some(d)
+}
+
+/// `.minecraft/versions/<id>/<id>.jar` 가 실제로 있는 버전 목록 (최신 수정순)
+pub fn installed_jars() -> Vec<(String, PathBuf)> {
+    let Some(mc) = minecraft_dir() else { return vec![] };
+    let Ok(rd) = fs::read_dir(mc.join("versions")) else { return vec![] };
+    let mut v: Vec<(String, PathBuf, std::time::SystemTime)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let id = e.file_name().to_string_lossy().to_string();
+            let jar = e.path().join(format!("{id}.jar"));
+            let t = fs::metadata(&jar).ok()?.modified().ok()?;
+            Some((id, jar, t))
+        })
+        .collect();
+    v.sort_by(|a, b| b.2.cmp(&a.2));
+    v.into_iter().map(|(a, b, _)| (a, b)).collect()
+}
+
+pub struct Vanilla {
+    pub path: PathBuf,
+    names: Vec<String>,
+    zip: RefCell<zip::ZipArchive<fs::File>>,
+}
+
+impl Vanilla {
+    pub fn open(path: &Path) -> Res<Vanilla> {
+        let f = fs::File::open(path).map_err(err("jar 열기 실패"))?;
+        let zip = zip::ZipArchive::new(f).map_err(err("jar 형식 오류"))?;
+        let mut names: Vec<String> = zip
+            .file_names()
+            .filter_map(|n| n.ok().map(|n| n.to_string()))
+            .filter(|n| n.starts_with("assets/"))
+            .collect();
+        names.sort();
+        Ok(Vanilla { path: path.to_path_buf(), names, zip: RefCell::new(zip) })
+    }
+
+    pub fn read(&self, rel: &str) -> Option<Vec<u8>> {
+        let mut z = self.zip.borrow_mut();
+        let mut f = z.by_name(rel).ok()?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        Some(buf)
+    }
+
+    pub fn list(&self, prefix: &str, suffix: &str) -> Vec<String> {
+        self.names.iter().filter(|n| n.starts_with(prefix) && n.ends_with(suffix)).cloned().collect()
+    }
+
+    /// prefix/<이름>.json 에서 이름만 뽑는다 (하위 폴더 제외)
+    pub fn stems(&self, prefix: &str) -> Vec<String> {
+        self.list(prefix, ".json")
+            .iter()
+            .map(|n| n[prefix.len()..n.len() - 5].to_string())
+            .filter(|n| !n.contains('/'))
+            .collect()
+    }
+}
+
+/// 팩 → 바닐라 jar 순서로 에셋을 찾는다.
+pub fn read_asset(pack: Option<&Pack>, vanilla: Option<&Vanilla>, rel: &str) -> Option<Vec<u8>> {
+    pack.and_then(|p| p.read(rel)).or_else(|| vanilla.and_then(|v| v.read(rel)))
+}
+
+pub fn read_json(pack: Option<&Pack>, vanilla: Option<&Vanilla>, rel: &str) -> Option<Value> {
+    let b = read_asset(pack, vanilla, rel)?;
+    serde_json::from_slice(&b).ok()
+}
+
+/// OptiFine CEM 이 지원하는 주요 엔티티 이름 (https://github.com/sp614x/optifine/blob/master/OptiFineDoc/doc/cem_model.txt)
+pub const CEM_ENTITIES: &[&str] = &[
+    "allay", "armadillo", "axolotl", "bat", "bee", "blaze", "boat", "camel", "cat", "cave_spider", "chicken", "cod",
+    "cow", "creeper", "dolphin", "donkey", "drowned", "elder_guardian", "ender_dragon", "enderman", "endermite",
+    "evoker", "fox", "frog", "ghast", "giant", "glow_squid", "goat", "guardian", "hoglin", "horse", "husk",
+    "illusioner", "iron_golem", "llama", "magma_cube", "minecart", "mooshroom", "mule", "ocelot", "panda", "parrot",
+    "phantom", "pig", "piglin", "piglin_brute", "pillager", "polar_bear", "pufferfish_big", "rabbit", "ravager",
+    "salmon", "sheep", "shulker", "silverfish", "skeleton", "skeleton_horse", "slime", "sniffer", "snow_golem",
+    "spider", "squid", "stray", "strider", "tadpole", "trader_llama", "tropical_fish_a", "turtle", "vex",
+    "villager", "vindicator", "wandering_trader", "warden", "witch", "wither", "wither_skeleton", "wolf", "zoglin",
+    "zombie", "zombie_horse", "zombie_villager", "zombified_piglin", "chest", "ender_chest", "bed", "bell",
+    "armor_stand", "player", "player_slim", "trident", "shield", "book", "banner", "sign", "head_player",
+];

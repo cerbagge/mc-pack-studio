@@ -1,0 +1,62 @@
+/* MC Pack Studio 미리보기 공용 스타일. 값은 모두 tokens.css 변수에서 가져옵니다. */
+body { margin: 0; background: var(--surface-0); color: var(--ink); font-family: var(--font-sans); font-size: 14px; line-height: 20px; text-shadow: var(--shadow-text); }
+.mps-row { display: flex; gap: var(--space-3); align-items: center; flex-wrap: wrap; padding: var(--space-5); }
+.mps-col { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-5); }
+.mps-muted { color: var(--ink-muted); }
+.mps-small { font-size: 12px; line-height: 16px; }
+
+/* 블록: 계단형 모서리(notch-md) + 안쪽 하이라이트 + 바깥 테두리 + 4px 그림자 */
+.mps-block {
+  --fill: var(--surface-2); --drop: var(--block-shadow); --n: var(--notch-md);
+  position: relative; display: flex; align-items: center; gap: var(--space-2);
+  min-height: var(--block-height); box-sizing: border-box; padding: 0 var(--space-4);
+  color: var(--ink-muted); font: 700 15px/20px var(--font-sans); text-shadow: var(--shadow-text);
+  background: none; border: 0; cursor: pointer; isolation: isolate; margin: 2px 2px 6px;
+}
+.mps-block::before, .mps-block::after { content: ""; position: absolute; inset: 0; z-index: -1;
+  clip-path: polygon(var(--n) 0, calc(100% - var(--n)) 0, calc(100% - var(--n)) var(--n), 100% var(--n), 100% calc(100% - var(--n)), calc(100% - var(--n)) calc(100% - var(--n)), calc(100% - var(--n)) 100%, var(--n) 100%, var(--n) calc(100% - var(--n)), 0 calc(100% - var(--n)), 0 var(--n), var(--n) var(--n)); }
+.mps-block::after { background: var(--drop); transform: translateY(4px); z-index: -2; outline: 2px solid var(--edge); }
+.mps-block::before { background: var(--fill);
+  box-shadow: inset 2px 2px 0 var(--bevel-light), inset -2px -2px 0 var(--bevel-dark), 0 0 0 2px var(--edge); }
+.mps-block:hover { --fill: var(--surface-3); }
+.mps-block[aria-pressed="true"], .mps-block[aria-current="page"], .mps-block.is-on { --fill: var(--accent); --drop: var(--accent-shadow); color: var(--on-accent); }
+.mps-block[aria-pressed="true"]:hover, .mps-block[aria-current="page"]:hover, .mps-block.is-on:hover { --fill: var(--accent-hover); }
+.mps-block.is-danger { --fill: var(--danger); --drop: var(--block-shadow); color: var(--on-danger); text-shadow: none; }
+.mps-block:disabled { cursor: default; color: var(--ink-muted); }
+.mps-block:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+.mps-block.is-on::before { background-image: radial-gradient(#ffffff1f 1px, transparent 1.5px); background-size: 7px 7px; background-color: var(--fill); }
+
+/* 작은 컨트롤: notch-sm + shadow-control */
+.mps-mini { --n: var(--notch-sm);
+  clip-path: polygon(var(--n) 0, calc(100% - var(--n)) 0, calc(100% - var(--n)) var(--n), 100% var(--n), 100% calc(100% - var(--n)), calc(100% - var(--n)) calc(100% - var(--n)), calc(100% - var(--n)) 100%, var(--n) 100%, var(--n) calc(100% - var(--n)), 0 calc(100% - var(--n)), 0 var(--n), var(--n) var(--n)); }
+.mps-shadowed { filter: drop-shadow(var(--shadow-control)); }
+.mps-check { width: 14px; height: 14px; background: var(--bevel-light); display: inline-grid; place-items: center; color: var(--on-accent); font-size: 10px; line-height: 1; }
+.mps-check.is-on { background: var(--accent); }
+.mps-toggle { width: 24px; height: 14px; background: var(--bevel-light); display: inline-flex; align-items: center; padding: 2px; box-sizing: border-box; }
+.mps-toggle .knob { width: 10px; height: 10px; background: var(--ink-muted); }
+.mps-toggle.is-on { background: var(--ink); justify-content: flex-end; }
+.mps-toggle.is-on .knob { background: var(--accent); }
+.mps-seg { display: flex; gap: var(--space-0); }
+.mps-seg span { flex: 1; text-align: center; padding: 3px var(--space-1) 5px; background: var(--bevel-light); color: var(--ink-muted); font-size: 14px; }
+.mps-seg span.is-on { background: var(--accent); color: var(--on-accent); }
+.mps-key { min-width: 21px; padding: 2px var(--space-1) 4px; background: var(--bevel-light); color: var(--ink-muted); font-size: 12px; text-align: center; }
+.mps-key.is-on { background: var(--accent); color: var(--on-accent); }
+.mps-slider { position: relative; height: 4px; background: var(--bevel-light); box-shadow: var(--shadow-control); }
+.mps-slider .fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent); }
+.mps-slider .handle { position: absolute; top: -2px; width: 8px; height: 8px; background: var(--ink); margin-left: -4px; }
+
+.mps-field { height: var(--control-height); box-sizing: border-box; padding: 0 var(--space-3); border: 1px solid var(--line-strong); background: var(--surface-0); color: var(--ink); font: inherit; text-shadow: none; min-width: 220px; }
+.mps-field:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.mps-label { font: 700 15px/20px var(--font-sans); }
+.mps-chip { display: inline-flex; align-items: center; gap: var(--space-1); padding: 0 var(--space-3); height: 22px; background: var(--cyan); color: var(--surface-0); font-size: 12px; text-shadow: none; }
+.mps-chip--warn { background: var(--gold); }
+.mps-chip--error { background: var(--danger); color: var(--on-danger); }
+.mps-chip--ok { background: var(--accent); color: var(--on-accent); text-shadow: var(--shadow-text); }
+.mps-chip--muted { background: var(--bevel-light); color: var(--ink); text-shadow: var(--shadow-text); }
+.mps-cmd { display: flex; align-items: flex-start; gap: var(--space-3); background: var(--surface-1); padding: var(--space-3); border: 1px solid var(--line-strong); }
+.mps-cmd code { flex: 1; font-family: var(--font-mono); font-size: 13px; line-height: 18px; white-space: pre-wrap; word-break: break-all; color: var(--ink); text-shadow: none; }
+.mps-tree { font-family: var(--font-mono); font-size: 13px; line-height: 22px; padding: var(--space-5); text-shadow: none; }
+.mps-tree .node { padding-left: var(--space-5); border-left: 1px solid var(--surface-3); margin-left: var(--space-1); }
+.mps-tree .type { color: var(--ink-muted); font-size: 12px; }
+.mps-tree .val { color: var(--cyan); }
+.mps-panel { background: var(--surface-deep); box-shadow: inset 2px 2px 0 var(--bevel-light), inset -2px -2px 0 var(--bevel-dark), 0 0 0 2px var(--edge), 0 4px 0 2px var(--accent-deep-shadow); padding: var(--space-4) var(--space-4) var(--space-3) var(--space-5); }
