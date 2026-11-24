@@ -60,6 +60,8 @@ pub struct App {
     sel_key: String,
     name_edit: String,
     lore_edit: String,
+    /// 지난 프레임에 그린 탭 (바뀌면 그 프레임을 한 번 더 계산한다)
+    shown_cat: Option<Cat>,
     // 3D 모델
     target_kind: usize,
     target: String,
@@ -118,6 +120,7 @@ impl App {
             sel_key: String::new(),
             name_edit: String::new(),
             lore_edit: String::new(),
+            shown_cat: None,
             target_kind: 0,
             target: String::new(),
             imported: None,
@@ -419,7 +422,14 @@ impl eframe::App for App {
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::SURFACE_0).inner_margin(Margin::same(24)))
-            .show(ui, |ui| match self.cat {
+            .show(ui, |ui| {
+                // 새로 나타난 위젯은 첫 계산에서 크기·상태를 몰라 한 프레임 다르게 그려진다 (깜빡임).
+                // 탭이 바뀐 프레임은 버리고 다시 계산해서, 완성된 화면만 내보낸다.
+                if self.shown_cat != Some(self.cat) {
+                    self.shown_cat = Some(self.cat);
+                    ui.ctx().request_discard("탭 전환");
+                }
+                match self.cat {
                 Cat::Items => self.ui_items(ui),
                 Cat::Pack => self.ui_pack(ui),
                 Cat::Model => self.ui_model(ui),
@@ -427,6 +437,7 @@ impl eframe::App for App {
                 Cat::Mob => self.ui_mob(ui),
                 Cat::Give => self.ui_give(ui),
                 Cat::Nbt => self.ui_nbt(ui),
+                }
             });
     }
 }
@@ -575,7 +586,7 @@ impl App {
                 });
                 ui.add_space(theme::SPACE_5);
                 theme::section(ui, "설명 (로어)");
-                ui.add(egui::TextEdit::multiline(&mut self.lore_edit).desired_rows(3).desired_width(w));
+                lore_editor(ui, "item", &mut self.lore_edit, w, 3);
                 let spec = GiveSpec { item: name.to_string(), lore: self.lore_edit.lines().map(String::from).collect(), ..Default::default() };
                 let (cmd, _) = give::build(&spec, &ver);
                 ui.add_space(theme::SPACE_2);
@@ -660,6 +671,116 @@ impl App {
 }
 
 const LANG_FILE: &str = "assets/minecraft/lang/ko_kr.json";
+
+/// 마인크래프트 글자 색 (give::COLORS 와 같은 순서)
+const MC_RGB: [u32; 16] = [
+    0x000000, 0x0000AA, 0x00AA00, 0x00AAAA, 0xAA0000, 0xAA00AA, 0xFFAA00, 0xAAAAAA, 0x555555, 0x5555FF, 0x55FF55, 0x55FFFF, 0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF,
+];
+const MC_COLOR_KO: [&str; 16] = ["검정", "진한 파랑", "진한 초록", "진한 청록", "진한 빨강", "진한 보라", "금색", "회색", "진한 회색", "파랑", "초록", "청록", "빨강", "연보라", "노랑", "흰색"];
+const LORE_EFFECTS: [(&str, char); 6] = [("굵게", 'l'), ("기울임", 'o'), ("밑줄", 'n'), ("취소선", 'm'), ("난독화", 'k'), ("초기화", 'r')];
+
+fn mc_rgb(name: &str) -> egui::Color32 {
+    let v = MC_RGB[give::COLORS.iter().position(|(n, _)| *n == name).unwrap_or(7)];
+    egui::Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+
+/// 로어 입력: 색·효과 버튼(& 코드 삽입) + 여러 줄 입력 + 게임 툴팁 미리보기. 내용이 바뀌면 true.
+fn lore_editor(ui: &mut Ui, salt: &str, text: &mut String, width: f32, rows: usize) -> bool {
+    let id = egui::Id::unique(("lore", salt));
+    let mut insert: Option<char> = None;
+    let sw = ((width - 7.0 * 4.0) / 8.0).min(32.0);
+    for row in 0..2 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for i in row * 8..row * 8 + 8 {
+                let (name, code) = give::COLORS[i];
+                let (r, resp) = ui.allocate_exact_size(vec2(sw, 24.0), Sense::click());
+                let p = ui.painter();
+                theme::notched_fill(p, r.translate(vec2(0.0, 2.0)), theme::NOTCH_SM, theme::EDGE);
+                theme::notched_fill(p, r, theme::NOTCH_SM, mc_rgb(name));
+                if resp.hovered() {
+                    p.rect_stroke(r.expand(1.0), 0.0, (2.0, theme::FOCUS), egui::StrokeKind::Outside);
+                }
+                if resp.on_hover_text(format!("{} (&{code})", MC_COLOR_KO[i])).clicked() {
+                    insert = Some(code);
+                }
+            }
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (label, code) in LORE_EFFECTS {
+            if theme::mini_button(ui, label, false).on_hover_text(format!("&{code}")).clicked() {
+                insert = Some(code);
+            }
+        }
+    });
+    ui.add_space(theme::SPACE_1);
+    let mut changed = ui.add(egui::TextEdit::multiline(text).id(id).desired_rows(rows).desired_width(width)).changed();
+    if let Some(code) = insert {
+        insert_code(ui.ctx(), id, text, code);
+        changed = true;
+    }
+    lore_preview(ui, text, width);
+    changed
+}
+
+/// 커서 자리에 &코드를 넣는다. 글자를 골라 둔 상태면 앞에 코드, 뒤에 &r 을 넣어 그 부분에만 적용한다.
+fn insert_code(ctx: &egui::Context, id: egui::Id, text: &mut String, code: char) {
+    use egui::text::{CCursor, CCursorRange};
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    let n = text.chars().count();
+    let (a, b) = state.cursor.char_range().map(|r| r.sorted_cursors()).map(|[x, y]| (x.index.0.min(n), y.index.0.min(n))).unwrap_or((n, n));
+    let byte = |i: usize| text.char_indices().nth(i).map(|(b, _)| b).unwrap_or(text.len());
+    let (ba, bb) = (byte(a), byte(b));
+    let tail = if a < b && code != 'r' { "&r" } else { "" };
+    text.insert_str(bb, tail);
+    text.insert_str(ba, &format!("&{code}"));
+    let cur = b + 2 + tail.len();
+    state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(cur))));
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
+/// 게임 툴팁처럼 색·효과를 입힌 로어 미리보기
+fn lore_preview(ui: &mut Ui, text: &str, width: f32) {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width - 20.0;
+    let t = (ui.input(|i| i.time) * 12.0) as usize;
+    let mut scrambled = false;
+    for (n, line) in lines.iter().enumerate() {
+        if n > 0 {
+            job.append("\n", 0.0, egui::text::TextFormat::default());
+        }
+        for seg in give::segments(line) {
+            let font = if seg.bold { theme::font_label() } else { theme::font_body() };
+            let color = mc_rgb(seg.color);
+            let stroke = |on: bool| if on { egui::Stroke::new(1.0, color) } else { egui::Stroke::NONE };
+            let shown: String = if seg.obfuscated {
+                scrambled = true;
+                const POOL: &[char] = &['#', '%', '&', '@', '$', '?', '▓', '▒', '░', '■'];
+                seg.text.chars().enumerate().map(|(i, c)| if c == ' ' { c } else { POOL[(i * 7 + t * 3 + i * t) % POOL.len()] }).collect()
+            } else {
+                seg.text.clone()
+            };
+            let format = egui::text::TextFormat { font_id: font, color, italics: seg.italic, underline: stroke(seg.underlined), strikethrough: stroke(seg.strikethrough), ..Default::default() };
+            job.append(&shown, 0.0, format);
+        }
+    }
+    if scrambled {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+    }
+    let galley = ui.painter().layout_job(job);
+    ui.add_space(theme::SPACE_2);
+    let (r, _) = ui.allocate_exact_size(vec2(width, galley.size().y + 20.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(r, 0.0, egui::Color32::from_rgba_unmultiplied(16, 0, 16, 240));
+    p.rect_stroke(r.shrink(2.0), 0.0, (2.0, egui::Color32::from_rgb(0x3a, 0x10, 0x8a)), egui::StrokeKind::Inside);
+    p.galley(r.min + vec2(10.0, 10.0), galley, egui::Color32::WHITE);
+}
 
 // ───────────────────────── 팩 정보 ─────────────────────────
 impl App {
@@ -1246,11 +1367,11 @@ impl App {
             self.open_cards.insert("give-deco", open);
             if open {
                 theme::module_panel(ui, true, |ui| {
-                    theme::setting_row(ui, "로어 (줄마다 한 줄)", |ui| {
-                        if ui.add(egui::TextEdit::multiline(&mut self.lore_text).desired_rows(2).desired_width(260.0)).changed() {
-                            self.give.lore = self.lore_text.lines().map(String::from).collect();
-                        }
-                    });
+                    theme::setting_row(ui, "로어 (줄마다 한 줄)", |_| {});
+                    if lore_editor(ui, "give", &mut self.lore_text, ui.available_width().min(420.0), 2) {
+                        self.give.lore = self.lore_text.lines().map(String::from).collect();
+                    }
+                    ui.add_space(theme::SPACE_3);
                     theme::setting_row(ui, "인챈트 (id 레벨, 줄마다)", |ui| {
                         if ui.add(egui::TextEdit::multiline(&mut self.enchant_text).desired_rows(2).desired_width(260.0).font(theme::font_code())).changed() {
                             self.give.enchants = self

@@ -98,6 +98,138 @@ fn legacy_text(text: &str, color: &str, bold: bool, italic: bool) -> String {
     s + text
 }
 
+/// 로어의 기본 색 (서식 코드가 없을 때, &r 로 되돌아가는 색)
+pub const LORE_COLOR: &str = "gray";
+
+/// 로어 한 줄을 & 서식 코드로 나눈 조각
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seg {
+    pub text: String,
+    pub color: &'static str,
+    pub bold: bool,
+    pub italic: bool,
+    pub underlined: bool,
+    pub strikethrough: bool,
+    pub obfuscated: bool,
+}
+
+impl Seg {
+    fn base() -> Seg {
+        Seg { text: String::new(), color: LORE_COLOR, bold: false, italic: false, underlined: false, strikethrough: false, obfuscated: false }
+    }
+    /// 켜진 효과의 (텍스트 컴포넌트 키, § 코드)
+    fn flags(&self) -> Vec<(&'static str, char)> {
+        [("bold", self.bold, 'l'), ("underlined", self.underlined, 'n'), ("strikethrough", self.strikethrough, 'm'), ("obfuscated", self.obfuscated, 'k')]
+            .into_iter()
+            .filter(|f| f.1)
+            .map(|(k, _, c)| (k, c))
+            .collect()
+    }
+}
+
+/// "&c빨강 &l굵게" 처럼 & 코드가 들어간 줄을 조각으로 나눈다.
+/// 0-9a-f 는 색(효과 초기화), l 굵게, o 기울임, n 밑줄, m 취소선, k 난독화, r 기본으로 되돌리기.
+pub fn segments(line: &str) -> Vec<Seg> {
+    let mut out = Vec::new();
+    let mut cur = Seg::base();
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '&' {
+            if let Some(n) = chars.peek().map(|c| c.to_ascii_lowercase()) {
+                let color = COLORS.iter().find(|(_, c)| *c == n).map(|(name, _)| *name);
+                if color.is_some() || "lonmkr".contains(n) {
+                    chars.next();
+                    if !cur.text.is_empty() {
+                        out.push(cur.clone());
+                        cur.text.clear();
+                    }
+                    match n {
+                        'l' => cur.bold = true,
+                        'o' => cur.italic = true,
+                        'n' => cur.underlined = true,
+                        'm' => cur.strikethrough = true,
+                        'k' => cur.obfuscated = true,
+                        'r' => cur = Seg::base(),
+                        _ => cur = Seg { color: color.unwrap(), ..Seg::base() },
+                    }
+                    continue;
+                }
+            }
+        }
+        cur.text.push(ch);
+    }
+    if !cur.text.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// 로어 한 줄 → JSON 텍스트 (조각이 여럿이면 배열, 첫 원소가 기본 서식)
+fn lore_json(line: &str) -> String {
+    let segs = segments(line);
+    let obj = |s: &Seg, top: bool| {
+        let mut o = serde_json::json!({ "text": s.text });
+        if top {
+            o["italic"] = s.italic.into();
+        }
+        o["color"] = s.color.into();
+        for (k, _) in s.flags() {
+            o[k] = true.into();
+        }
+        if !top && s.italic {
+            o["italic"] = true.into();
+        }
+        o
+    };
+    if segs.len() == 1 {
+        return obj(&segs[0], true).to_string();
+    }
+    let mut a = vec![serde_json::json!({ "text": "", "italic": false, "color": LORE_COLOR })];
+    a.extend(segs.iter().map(|s| obj(s, false)));
+    serde_json::Value::Array(a).to_string()
+}
+
+/// 로어 한 줄 → SNBT 텍스트 (1.21.5+)
+fn lore_snbt(line: &str) -> String {
+    let segs = segments(line);
+    let obj = |s: &Seg, top: bool| {
+        let mut parts = vec![format!("text:{}", q(&s.text)), format!("color:{}", q(s.color))];
+        parts.extend(s.flags().iter().map(|(k, _)| format!("{k}:true")));
+        if top {
+            parts.push(format!("italic:{}", s.italic));
+        } else if s.italic {
+            parts.push("italic:true".into());
+        }
+        format!("{{{}}}", parts.join(","))
+    };
+    if segs.len() == 1 {
+        return obj(&segs[0], true);
+    }
+    let mut a = vec![format!("{{text:\"\",color:{},italic:false}}", q(LORE_COLOR))];
+    a.extend(segs.iter().map(|s| obj(s, false)));
+    format!("[{}]", a.join(","))
+}
+
+/// 로어 한 줄 → § 코드 문자열 (1.12 이하)
+fn lore_legacy(line: &str) -> String {
+    let mut out = String::new();
+    for s in segments(line) {
+        if let Some((_, c)) = COLORS.iter().find(|(n, _)| *n == s.color) {
+            out.push('§');
+            out.push(*c);
+        }
+        for (_, c) in s.flags() {
+            out.push('§');
+            out.push(c);
+        }
+        if s.italic {
+            out.push_str("§o");
+        }
+        out.push_str(&s.text);
+    }
+    out
+}
+
 fn ns(id: &str) -> String {
     let id = id.trim();
     if id.contains(':') { id.to_string() } else { format!("minecraft:{id}") }
@@ -122,7 +254,7 @@ pub fn build(s: &GiveSpec, v: &McVersion) -> (String, Vec<String>) {
             c.push(format!("custom_name={}", text(&name, &s.color, s.bold, s.italic)));
         }
         if !lore.is_empty() {
-            let l: Vec<String> = lore.iter().map(|l| text(l, "gray", false, false)).collect();
+            let l: Vec<String> = lore.iter().map(|l| if v.snbt_text() { lore_snbt(l) } else { sq(&lore_json(l)) }).collect();
             c.push(format!("lore=[{}]", l.join(",")));
         }
         if !enchants.is_empty() {
@@ -180,7 +312,7 @@ pub fn build(s: &GiveSpec, v: &McVersion) -> (String, Vec<String>) {
     if !lore.is_empty() {
         let l: Vec<String> = lore
             .iter()
-            .map(|l| if v.json_lore() { sq(&json_text(l, "gray", false, false)) } else { q(&legacy_text(l, "gray", false, false)) })
+            .map(|l| if v.json_lore() { sq(&lore_json(l)) } else { q(&lore_legacy(l)) })
             .collect();
         display.push(format!("Lore:[{}]", l.join(",")));
     }
@@ -275,6 +407,21 @@ mod tests {
         let (c, w) = build(&spec(), &ver("1.12.2"));
         assert_eq!(c, "/give @p minecraft:diamond_sword 1 0 {display:{Name:\"§b서리검\"}}");
         assert_eq!(w.len(), 2);
+    }
+    #[test]
+    fn lore_codes() {
+        let segs = segments("&c빨강 &l굵게&r기본 & 그대로");
+        assert_eq!(segs.len(), 3);
+        assert_eq!((segs[0].text.as_str(), segs[0].color, segs[0].bold), ("빨강 ", "red", false));
+        assert_eq!((segs[1].text.as_str(), segs[1].color, segs[1].bold), ("굵게", "red", true));
+        assert_eq!((segs[2].text.as_str(), segs[2].color), ("기본 & 그대로", "gray"));
+        let s = GiveSpec { lore: vec!["&6금&o빛".into(), "보통".into()], ..Default::default() };
+        let (c, _) = build(&s, &ver("1.21.5"));
+        assert!(c.contains(r#"lore=[[{text:"",color:"gray",italic:false},{text:"금",color:"gold"},{text:"빛",color:"gold",italic:true}],{text:"보통",color:"gray",italic:false}]"#), "{c}");
+        let (c, _) = build(&s, &ver("1.20.1"));
+        assert!(c.contains(r#"Lore:['[{"text":"","italic":false,"color":"gray"},{"text":"금","color":"gold"},{"text":"빛","color":"gold","italic":true}]','{"text":"보통","italic":false,"color":"gray"}']"#), "{c}");
+        let (c, _) = build(&s, &ver("1.12.2"));
+        assert!(c.contains("Lore:[\"§6금§6§o빛\",\"§7보통\"]"), "{c}");
     }
     #[test]
     fn quote_escaping() {
