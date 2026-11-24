@@ -276,7 +276,7 @@ impl App {
                 let load = |path: &str| read_json(p, v, path);
                 self.item_model_json(group, name).map(|j| preview3d::build(&j, &load)).unwrap_or_default()
             }
-            2 => Model { flat: Some(format!("assets/minecraft/textures/entity/{name}.png")), ..Default::default() },
+            2 => self.entity_icon(name).unwrap_or_else(|| Model { flat: Some(entity_texture(name)), ..Default::default() }),
             _ => Model { flat: Some(format!("assets/minecraft/textures/mob_effect/{name}.png")), ..Default::default() },
         };
         let mut m = m;
@@ -285,6 +285,30 @@ impl App {
         }
         self.icons.insert(key, m.clone());
         m
+    }
+
+    /// 엔티티 아이콘: 몹 모델은 jar 에 없고(게임 코드에 있음) 텍스처는 전개도라서,
+    /// 같은 몹의 스폰알 → 같은 이름의 아이템(보트·광산 수레 등) 순으로 찾는다.
+    fn entity_icon(&self, name: &str) -> Option<Model> {
+        let (p, v) = (self.pack.as_ref(), self.vanilla.as_ref());
+        let load = |path: &str| read_json(p, v, path);
+        let mut cands: Vec<String> = name.rsplit('/').map(|c| if c == "armorstand" { "armor_stand".into() } else { c.to_string() }).collect();
+        cands.dedup();
+        // boat/acacia → acacia_boat, chest_boat/oak → oak_chest_boat
+        if let (Some((dir, _)), Some(last)) = (name.split_once('/'), cands.first().cloned()) {
+            cands.insert(0, format!("{last}_{dir}"));
+        }
+        for c in &cands {
+            for item in [format!("{c}_spawn_egg"), c.to_string()] {
+                if let Some(j) = self.item_model_json(1, &item) {
+                    let m = preview3d::build(&j, &load);
+                    if !m.faces.is_empty() || m.flat.is_some() {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// 그릴 면이 없는 특수 렌더러 아이템의 대체 아이콘: 현수막·침대는 같은 색 양털, 그 밖은 대표 텍스처
@@ -302,6 +326,9 @@ impl App {
     }
 
     fn texture_for(&mut self, group: usize, name: &str) -> Option<String> {
+        if group == 2 {
+            return Some(entity_texture(name));
+        }
         let m = self.icon_model(group, name);
         m.flat.clone().or_else(|| m.faces.iter().find(|f| f.shade == 1.0).or(m.faces.first()).map(|f| f.tex.clone()))
     }
@@ -324,6 +351,10 @@ impl App {
     fn card_open(&mut self, key: &'static str, default: bool) -> bool {
         *self.open_cards.entry(key).or_insert(default)
     }
+}
+
+fn entity_texture(name: &str) -> String {
+    format!("assets/minecraft/textures/entity/{name}.png")
 }
 
 /// 칸 너비에 맞춰 최대 두 줄로 줄바꿈하고, 넘치면 … 을 붙인 가운데 정렬 글자
