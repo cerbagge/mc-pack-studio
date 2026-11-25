@@ -24,10 +24,12 @@ struct Cube {
     uv: [f32; 2],
     inflate: f32,
     mirror: bool,
+    /// 감싼 상자보다 나중에 그린다 (슬라임 겉껍질처럼 크기를 키우지 않은 덧씌움)
+    over: bool,
 }
 
 fn c(pivot: V3, origin: V3, size: V3, uv: [f32; 2]) -> Cube {
-    Cube { pivot, rot: [0.0; 3], origin, size, uv, inflate: 0.0, mirror: false }
+    Cube { pivot, rot: [0.0; 3], origin, size, uv, inflate: 0.0, mirror: false, over: false }
 }
 
 impl Cube {
@@ -45,6 +47,10 @@ impl Cube {
     }
     fn mirror(mut self) -> Self {
         self.mirror = true;
+        self
+    }
+    fn over(mut self) -> Self {
+        self.over = true;
         self
     }
 }
@@ -101,7 +107,7 @@ fn push_cube(out: &mut Vec<Face>, t: &Tex, k: Cube) {
         ([[f0, f1, t2], [t0, f1, t2], [t0, f1, f2], [f0, f1, f2]], bottom, 0.5),
     ];
     let group = (out.len() / 6) as u32;
-    let bias = if k.inflate > 0.0 { 2.0 } else { 0.0 };
+    let bias = if k.inflate > 0.0 || k.over { 2.0 } else { 0.0 };
     for (corners, r, shade) in faces {
         let (mut u0, mut u1) = (r[0] / t.w, r[2] / t.w);
         if k.mirror {
@@ -128,12 +134,28 @@ pub enum Kind {
     Sheep,
     Chicken,
     Spider,
+    Enderman,
+    Slime,
+    IronGolem,
+    Villager,
+    Wolf,
+    Cat,
+    Bee,
 }
 
 /// "zombie/zombie", "pig/pig_temperate", "player/slim/alex" 같은 엔티티 텍스처 이름 → 모델 종류
 pub fn kind_for(name: &str) -> Option<Kind> {
     let stem = name.rsplit('/').next().unwrap_or(name);
-    if stem.contains("baby") || stem.contains("overlay") || stem.contains("outer") || stem.contains("eyes") || stem.contains("armor") {
+    if ["baby", "overlay", "outer", "eyes", "armor", "collar", "crackiness", "stinger", "fangs"].iter().any(|w| stem.contains(w)) {
+        return None;
+    }
+    // 몹 폴더에 있는 텍스처만 몹으로 본다 (banner/creeper 같은 현수막 무늬 제외). 옛 버전은 폴더 없이 entity/ 바로 아래에 있다.
+    const MOB_DIRS: [&str; 19] = [
+        "zombie", "skeleton", "creeper", "pig", "cow", "sheep", "chicken", "spider", "player", "enderman", "slime", "iron_golem", "villager",
+        "zombie_villager", "illager", "wolf", "cat", "bee", "wandering_trader",
+    ];
+    let dir = name.split_once('/').map(|(d, _)| d).unwrap_or("");
+    if !dir.is_empty() && !MOB_DIRS.contains(&dir) {
         return None;
     }
     if let Some(rest) = name.strip_prefix("player/") {
@@ -151,6 +173,14 @@ pub fn kind_for(name: &str) -> Option<Kind> {
         "sheep" => Kind::Sheep,
         "chicken" => Kind::Chicken,
         "spider" | "cave_spider" => Kind::Spider,
+        "enderman" => Kind::Enderman,
+        "slime" => Kind::Slime,
+        "iron_golem" => Kind::IronGolem,
+        "villager" | "zombie_villager" | "wandering_trader" | "evoker" | "pillager" | "vindicator" | "illusioner" => Kind::Villager,
+        "bee" | "bee_angry" | "bee_nectar" | "bee_angry_nectar" => Kind::Bee,
+        "ocelot" => Kind::Cat,
+        b if b.starts_with("cat_") => Kind::Cat,
+        b if b.starts_with("wolf") => Kind::Wolf,
         _ => return None,
     })
 }
@@ -244,6 +274,86 @@ pub fn build(kind: Kind, t: &Tex, extra: Option<&Tex>) -> Model {
                 push_cube(&mut f, t, c([4.0, 15.0, z], [-1.0, -1.0, -1.0], [16.0, 2.0, 2.0], [18.0, 0.0]).rot([0.0, -yr, zr]));
             }
         }
+        Kind::Enderman => {
+            push_cube(&mut f, t, c([0.0, -14.0, 0.0], [-4.0, -8.0, -4.0], [8.0, 8.0, 8.0], [0.0, 0.0]).grow(-0.5));
+            push_cube(&mut f, t, c([0.0, -14.0, 0.0], [-4.0, -8.0, -4.0], [8.0, 8.0, 8.0], [0.0, 16.0]).grow(-0.5).over());
+            push_cube(&mut f, t, c([0.0, -14.0, 0.0], [-4.0, 0.0, -2.0], [8.0, 12.0, 4.0], [32.0, 16.0]));
+            push_cube(&mut f, t, c([-5.0, -12.0, 0.0], [-1.0, -2.0, -1.0], [2.0, 30.0, 2.0], [56.0, 0.0]));
+            push_cube(&mut f, t, c([5.0, -12.0, 0.0], [-1.0, -2.0, -1.0], [2.0, 30.0, 2.0], [56.0, 0.0]).mirror());
+            push_cube(&mut f, t, c([-2.0, -5.0, 0.0], [-1.0, 0.0, -1.0], [2.0, 30.0, 2.0], [56.0, 0.0]));
+            push_cube(&mut f, t, c([2.0, -5.0, 0.0], [-1.0, 0.0, -1.0], [2.0, 30.0, 2.0], [56.0, 0.0]).mirror());
+        }
+        Kind::Slime => {
+            push_cube(&mut f, t, c([0.0; 3], [-3.0, 17.0, -3.0], [6.0, 6.0, 6.0], [0.0, 16.0]));
+            push_cube(&mut f, t, c([0.0; 3], [-3.25, 18.0, -3.5], [2.0, 2.0, 2.0], [32.0, 0.0]));
+            push_cube(&mut f, t, c([0.0; 3], [1.25, 18.0, -3.5], [2.0, 2.0, 2.0], [32.0, 4.0]));
+            push_cube(&mut f, t, c([0.0; 3], [0.0, 21.0, -3.5], [1.0, 1.0, 1.0], [32.0, 8.0]));
+            push_cube(&mut f, t, c([0.0; 3], [-4.0, 16.0, -4.0], [8.0, 8.0, 8.0], [0.0, 0.0]).over());
+        }
+        Kind::IronGolem => {
+            push_cube(&mut f, t, c([0.0, -7.0, -2.0], [-4.0, -12.0, -5.5], [8.0, 10.0, 8.0], [0.0, 0.0]));
+            push_cube(&mut f, t, c([0.0, -7.0, -2.0], [-1.0, -5.0, -7.5], [2.0, 4.0, 2.0], [24.0, 0.0]));
+            push_cube(&mut f, t, c([0.0, -7.0, 0.0], [-9.0, -2.0, -6.0], [18.0, 12.0, 11.0], [0.0, 40.0]));
+            push_cube(&mut f, t, c([0.0, -7.0, 0.0], [-4.5, 10.0, -3.0], [9.0, 5.0, 6.0], [0.0, 70.0]).grow(0.5));
+            push_cube(&mut f, t, c([0.0, -7.0, 0.0], [-13.0, -2.5, -3.0], [4.0, 30.0, 6.0], [60.0, 21.0]));
+            push_cube(&mut f, t, c([0.0, -7.0, 0.0], [9.0, -2.5, -3.0], [4.0, 30.0, 6.0], [60.0, 58.0]));
+            push_cube(&mut f, t, c([-4.0, 11.0, 0.0], [-3.5, -3.0, -3.0], [6.0, 16.0, 5.0], [37.0, 0.0]));
+            push_cube(&mut f, t, c([5.0, 11.0, 0.0], [-3.5, -3.0, -3.0], [6.0, 16.0, 5.0], [60.0, 0.0]).mirror());
+        }
+        Kind::Villager => {
+            push_cube(&mut f, t, c([0.0; 3], [-4.0, -10.0, -4.0], [8.0, 10.0, 8.0], [0.0, 0.0]));
+            push_cube(&mut f, t, c([0.0, -2.0, 0.0], [-1.0, -1.0, -6.0], [2.0, 4.0, 2.0], [24.0, 0.0]));
+            push_cube(&mut f, t, c([0.0; 3], [-4.0, 0.0, -3.0], [8.0, 12.0, 6.0], [16.0, 20.0]));
+            push_cube(&mut f, t, c([0.0; 3], [-4.0, 0.0, -3.0], [8.0, 20.0, 6.0], [0.0, 38.0]).grow(0.5));
+            // 팔짱 낀 팔
+            let arms = [0.0, 3.0, -1.0];
+            push_cube(&mut f, t, c(arms, [-8.0, -2.0, -2.0], [4.0, 8.0, 4.0], [44.0, 22.0]).rot_x(-0.75));
+            push_cube(&mut f, t, c(arms, [4.0, -2.0, -2.0], [4.0, 8.0, 4.0], [44.0, 22.0]).mirror().rot_x(-0.75));
+            push_cube(&mut f, t, c(arms, [-4.0, 2.0, -2.0], [8.0, 4.0, 4.0], [40.0, 38.0]).rot_x(-0.75));
+            push_cube(&mut f, t, c([-2.0, 12.0, 0.0], [-2.0, 0.0, -2.0], [4.0, 12.0, 4.0], [0.0, 22.0]));
+            push_cube(&mut f, t, c([2.0, 12.0, 0.0], [-2.0, 0.0, -2.0], [4.0, 12.0, 4.0], [0.0, 22.0]).mirror());
+        }
+        Kind::Wolf => {
+            let head = [-1.0, 13.5, -7.0];
+            push_cube(&mut f, t, c(head, [-2.0, -3.0, -2.0], [6.0, 6.0, 4.0], [0.0, 0.0]));
+            push_cube(&mut f, t, c(head, [-2.0, -5.0, 0.0], [2.0, 2.0, 1.0], [16.0, 14.0]));
+            push_cube(&mut f, t, c(head, [2.0, -5.0, 0.0], [2.0, 2.0, 1.0], [16.0, 14.0]));
+            push_cube(&mut f, t, c(head, [-0.5, 0.0, -5.0], [3.0, 3.0, 4.0], [0.0, 10.0]));
+            push_cube(&mut f, t, c([0.0, 14.0, 2.0], [-3.0, -2.0, -3.0], [6.0, 9.0, 6.0], [18.0, 14.0]).rot_x(FRAC_PI_2));
+            push_cube(&mut f, t, c([-1.0, 14.0, -3.0], [-3.0, -3.0, -3.0], [8.0, 6.0, 7.0], [21.0, 0.0]).rot_x(FRAC_PI_2));
+            for (x, z) in [(-2.5, 7.0), (0.5, 7.0), (-2.5, -4.0), (0.5, -4.0)] {
+                push_cube(&mut f, t, c([x, 16.0, z], [0.0, 0.0, -1.0], [2.0, 8.0, 2.0], [0.0, 18.0]));
+            }
+            push_cube(&mut f, t, c([-1.0, 12.0, 8.0], [0.0, 0.0, -1.0], [2.0, 8.0, 2.0], [9.0, 18.0]).rot_x(0.63));
+        }
+        Kind::Cat => {
+            let head = [0.0, 15.0, -9.0];
+            push_cube(&mut f, t, c(head, [-2.5, -2.0, -3.0], [5.0, 4.0, 5.0], [0.0, 0.0]));
+            push_cube(&mut f, t, c(head, [-1.5, -0.02, -4.0], [3.0, 2.0, 2.0], [0.0, 24.0]));
+            push_cube(&mut f, t, c(head, [-2.0, -3.0, 0.0], [1.0, 1.0, 2.0], [0.0, 10.0]));
+            push_cube(&mut f, t, c(head, [1.0, -3.0, 0.0], [1.0, 1.0, 2.0], [6.0, 10.0]));
+            push_cube(&mut f, t, c([0.0, 12.0, -10.0], [-2.0, 3.0, -8.0], [4.0, 16.0, 6.0], [20.0, 0.0]).rot_x(FRAC_PI_2));
+            push_cube(&mut f, t, c([0.0, 15.0, 8.0], [-0.5, 0.0, 0.0], [1.0, 8.0, 1.0], [0.0, 15.0]).rot_x(0.9));
+            push_cube(&mut f, t, c([0.0, 20.0, 14.0], [-0.5, 0.0, 0.0], [1.0, 8.0, 1.0], [4.0, 15.0]).rot_x(1.73));
+            for x in [1.1, -1.1] {
+                push_cube(&mut f, t, c([x, 18.0, 5.0], [-1.0, 0.0, 1.0], [2.0, 6.0, 2.0], [8.0, 13.0]));
+            }
+            for x in [1.2, -1.2] {
+                push_cube(&mut f, t, c([x, 14.1, -5.0], [-1.0, 0.0, 0.0], [2.0, 10.0, 2.0], [40.0, 0.0]));
+            }
+        }
+        Kind::Bee => {
+            let bone = [0.0, 19.0, 0.0];
+            push_cube(&mut f, t, c(bone, [-3.5, -4.0, -5.0], [7.0, 7.0, 10.0], [0.0, 0.0]));
+            push_cube(&mut f, t, c(bone, [0.0, -1.0, 5.0], [0.0, 1.0, 2.0], [26.0, 7.0]));
+            push_cube(&mut f, t, c([0.0, 17.0, -5.0], [1.5, -2.0, -3.0], [1.0, 2.0, 3.0], [2.0, 0.0]));
+            push_cube(&mut f, t, c([0.0, 17.0, -5.0], [-2.5, -2.0, -3.0], [1.0, 2.0, 3.0], [2.0, 3.0]));
+            push_cube(&mut f, t, c([-1.5, 15.0, -3.0], [-9.0, 0.0, 0.0], [9.0, 0.0, 6.0], [0.0, 18.0]));
+            push_cube(&mut f, t, c([1.5, 15.0, -3.0], [0.0, 0.0, 0.0], [9.0, 0.0, 6.0], [0.0, 18.0]).mirror());
+            for (z, v) in [(-2.0, 1.0), (0.0, 3.0), (2.0, 5.0)] {
+                push_cube(&mut f, t, c([1.5, 22.0, z], [-5.0, 0.0, 0.0], [7.0, 2.0, 0.0], [26.0, v]));
+            }
+        }
     }
     fit(&mut f);
     Model { faces: f, flat: None, particle: None, mob: true }
@@ -301,6 +411,14 @@ mod tests {
         assert_eq!(kind_for("pig/pig_temperate_baby"), None);
         assert_eq!(kind_for("zombie/drowned_outer_layer"), None);
         assert_eq!(kind_for("allay/allay"), None);
+        // 현수막 무늬·상자는 몹이 아니다
+        assert_eq!(kind_for("banner/creeper"), None);
+        assert_eq!(kind_for("chest/normal"), None);
+        assert_eq!(kind_for("wolf/wolf_ashen_tame"), Some(Kind::Wolf));
+        assert_eq!(kind_for("wolf/wolf_collar"), None);
+        assert_eq!(kind_for("cat/ocelot"), Some(Kind::Cat));
+        assert_eq!(kind_for("illager/pillager"), Some(Kind::Villager));
+        assert_eq!(kind_for("bee/bee_stinger"), None);
     }
 
     #[test]

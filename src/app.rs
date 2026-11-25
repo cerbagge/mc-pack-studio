@@ -272,7 +272,8 @@ impl App {
         let strip = |prefix: &str| -> Vec<String> {
             v.list(prefix, ".png").iter().map(|p| p[prefix.len()..p.len() - 4].to_string()).collect()
         };
-        let mut entities = strip("assets/minecraft/textures/entity/");
+        // entity 폴더에는 상자·현수막·방패처럼 블록·아이템용 텍스처도 있으므로 뺀다
+        let mut entities: Vec<String> = strip("assets/minecraft/textures/entity/").into_iter().filter(|n| !is_block_entity_texture(n)).collect();
         let mut effects = strip("assets/minecraft/textures/mob_effect/");
         for l in [&mut blocks, &mut items, &mut entities, &mut effects] {
             l.sort();
@@ -396,6 +397,18 @@ impl App {
 
     fn card_open(&mut self, key: &'static str, default: bool) -> bool {
         *self.open_cards.entry(key).or_insert(default)
+    }
+}
+
+/// 엔티티 목록에서 뺄 블록·아이템용 텍스처 (상자, 현수막, 침대, 표지판, 방패, 장식 항아리, 장비 등)
+fn is_block_entity_texture(name: &str) -> bool {
+    const DIRS: [&str; 16] = [
+        "banner", "beacon", "bed", "bell", "chest", "conduit", "cushion", "decorated_pot", "enchantment", "end_portal", "equipment", "shield", "signs", "experience", "lead_knot", "fishing",
+    ];
+    const ROOT: [&str; 6] = ["banner_base", "shield_base", "shield_base_nopattern", "beacon_beam", "enchanting_table_book", "experience_orb"];
+    match name.split_once('/') {
+        Some((dir, _)) => DIRS.contains(&dir),
+        None => ROOT.contains(&name),
     }
 }
 
@@ -916,11 +929,9 @@ impl App {
         let top = r.min.y + 46.0;
         // 가운데 정렬 galley 는 기준점이 글자 가운데에 있을 수 있으므로 rect 중심으로 맞춘다
         painter.galley(pos2(r.center().x - galley.rect.center().x, top), galley, color);
-        let tip = match &ko {
-            Some(k) => format!("{k} ({name})"),
-            None => name.clone(),
-        };
-        if resp.on_hover_text(tip).clicked() {
+        // 툴팁은 두지 않는다: 타일 사이를 지날 때마다 커서 오른쪽 아래에 켜졌다 꺼져 깜빡여 보인다.
+        // 전체 이름과 ID 는 클릭하면 오른쪽 정보 패널에 나온다.
+        if resp.clicked() {
             self.selected = Some((group, name.clone()));
         }
     }
