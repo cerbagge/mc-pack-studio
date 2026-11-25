@@ -115,20 +115,32 @@ pub fn minecraft_dir() -> Option<PathBuf> {
 }
 
 /// `.minecraft/versions/<id>/<id>.jar` 가 실제로 있는 버전 목록 (최신 수정순)
+/// 쓸 수 있는 클라이언트 jar: 런처가 설치한 것(.minecraft/versions/<id>/<id>.jar)과
+/// 앱이 내려받은 것(%LOCALAPPDATA%/mc-pack-studio/versions/<id>.jar). 버전 번호 높은 순.
 pub fn installed_jars() -> Vec<(String, PathBuf)> {
-    let Some(mc) = minecraft_dir() else { return vec![] };
-    let Ok(rd) = fs::read_dir(mc.join("versions")) else { return vec![] };
-    let mut v: Vec<(String, PathBuf, std::time::SystemTime)> = rd
-        .flatten()
-        .filter_map(|e| {
+    let mut v: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(rd) = minecraft_dir().and_then(|mc| fs::read_dir(mc.join("versions")).ok()) {
+        for e in rd.flatten() {
             let id = e.file_name().to_string_lossy().to_string();
             let jar = e.path().join(format!("{id}.jar"));
-            let t = fs::metadata(&jar).ok()?.modified().ok()?;
-            Some((id, jar, t))
-        })
-        .collect();
-    v.sort_by(|a, b| b.2.cmp(&a.2));
-    v.into_iter().map(|(a, b, _)| (a, b)).collect()
+            if jar.is_file() {
+                v.push((id, jar));
+            }
+        }
+    }
+    if let Some(rd) = crate::download::cache_dir().and_then(|d| fs::read_dir(d).ok()) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "jar") {
+                let id = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                if !v.iter().any(|(i, _)| *i == id) {
+                    v.push((id, p));
+                }
+            }
+        }
+    }
+    v.sort_by(|a, b| crate::download::sort_key(&b.0).cmp(&crate::download::sort_key(&a.0)).then(a.0.cmp(&b.0)));
+    v
 }
 
 pub struct Vanilla {
@@ -176,10 +188,17 @@ impl Vanilla {
 /// jar 버전의 에셋 색인이 없으면 PC 에 있는 가장 최신 색인을 쓴다. (이름표, 쓴 색인 id)
 pub fn korean_names(jar: &Path) -> Option<(HashMap<String, String>, String)> {
     let versions_dir = jar.parent()?;
-    let mc = versions_dir.parent()?.parent()?;
     let id = jar.file_stem()?.to_string_lossy().to_string();
-    let wanted = fs::read_to_string(versions_dir.join(format!("{id}.json")))
-        .ok()
+    // 런처 폴더 밖(앱이 내려받은 jar)이면 .minecraft 의 에셋을 쓴다
+    let mc = versions_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .filter(|m| m.join("assets/indexes").is_dir())
+        .map(Path::to_path_buf)
+        .or_else(minecraft_dir)?;
+    let wanted = [versions_dir.join(format!("{id}.json")), mc.join("versions").join(&id).join(format!("{id}.json"))]
+        .iter()
+        .find_map(|p| fs::read_to_string(p).ok())
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v["assetIndex"]["id"].as_str().map(String::from));
     let indexes = mc.join("assets/indexes");

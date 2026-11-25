@@ -15,6 +15,10 @@ pub struct Face {
     pub uv: [[f32; 2]; 4],
     pub tex: String,
     pub shade: f32,
+    /// 같은 상자에 속한 면끼리 같은 번호 (몹 그리기 순서용)
+    pub group: u32,
+    /// 덧씌우는 상자(모자·양털)는 감싼 상자보다 나중에 그리도록 깊이에 더하는 값
+    pub bias: f32,
 }
 
 #[derive(Clone, Default)]
@@ -24,6 +28,8 @@ pub struct Model {
     pub flat: Option<String>,
     /// 모델의 대표 텍스처 (특수 렌더러 아이템의 대체 아이콘)
     pub particle: Option<String>,
+    /// 몹 모델: 상자 단위로 순서를 정하고, 투명한 앞면 너머 뒷면도 그린다
+    pub mob: bool,
 }
 
 /// "minecraft:block/stone" / "block/stone" → "assets/minecraft/textures/block/stone.png"
@@ -47,7 +53,9 @@ pub fn build(model: &Value, load: &dyn Fn(&str) -> Option<Value>) -> Model {
     while let Some(m) = cur {
         if let Some(t) = m["textures"].as_object() {
             for (k, v) in t {
-                textures.entry(k.clone()).or_insert(v.clone());
+                // 26.x 부터는 {"sprite": "...", "force_translucent": true} 객체로도 적는다
+                let v = v.get("sprite").cloned().unwrap_or_else(|| v.clone());
+                textures.entry(k.clone()).or_insert(v);
             }
         }
         if elements.is_none() {
@@ -83,7 +91,7 @@ pub fn build(model: &Value, load: &dyn Fn(&str) -> Option<Value>) -> Model {
         } else {
             None
         };
-        return Model { faces: vec![], flat, particle };
+        return Model { faces: vec![], flat, particle, mob: false };
     };
     let mut faces = Vec::new();
     for e in &elements {
@@ -133,10 +141,10 @@ pub fn build(model: &Value, load: &dyn Fn(&str) -> Option<Value>) -> Model {
             let turns = (face["rotation"].as_i64().unwrap_or(0) / 90).rem_euclid(4) as usize;
             // 텍스처를 시계 방향으로 돌리면 면의 좌상단에 텍스처의 좌하단이 온다
             uv.rotate_right(turns);
-            faces.push(Face { corners: corners.map(rotate), uv, tex, shade });
+            faces.push(Face { corners: corners.map(rotate), uv, tex, shade, group: 0, bias: 0.0 });
         }
     }
-    Model { faces, flat: None, particle }
+    Model { faces, flat: None, particle, mob: false }
 }
 
 /// 팩/바닐라에서 읽은 텍스처 캐시 (경로 → 핸들, 원본 크기)
@@ -200,18 +208,35 @@ pub fn paint(
         let z2 = y * sp + z1 * cp;
         (pos2(rect.center().x + x1 * scale, rect.center().y - y2 * scale), z2)
     };
-    let mut drawn: Vec<(f32, Mesh)> = Vec::new();
-    for f in &model.faces {
-        let pts = f.corners.map(&project);
-        let depth = pts.iter().map(|p| p.1).sum::<f32>() / 4.0;
-        // 뒷면 제거: 화면에서 시계 반대 방향이면 뒷면
+    let projected: Vec<([(Pos2, f32); 4], f32)> = model
+        .faces
+        .iter()
+        .map(|f| {
+            let pts = f.corners.map(&project);
+            let depth = pts.iter().map(|p| p.1).sum::<f32>() / 4.0;
+            (pts, depth)
+        })
+        .collect();
+    // 몹은 상자 중심 깊이로 순서를 정한다 (면 중심만 보면 작은 상자가 큰 면 뒤로 숨는다)
+    let mut groups: HashMap<u32, (f32, f32)> = HashMap::new();
+    if model.mob {
+        for (f, (_, d)) in model.faces.iter().zip(&projected) {
+            let e = groups.entry(f.group).or_insert((0.0, 0.0));
+            e.0 += d;
+            e.1 += 1.0;
+        }
+    }
+    let mut drawn: Vec<((f32, f32, f32), Mesh)> = Vec::new();
+    for (f, (pts, depth)) in model.faces.iter().zip(projected) {
+        // 화면에서 시계 반대 방향이면 뒷면
         let area = (pts[1].0.x - pts[0].0.x) * (pts[2].0.y - pts[0].0.y) - (pts[2].0.x - pts[0].0.x) * (pts[1].0.y - pts[0].0.y);
-        if area < 0.0 {
+        let front = area >= 0.0;
+        if !front && !model.mob {
             continue;
         }
         let Some((id, size)) = tex(&f.tex) else { continue };
         let vscale = if size[1] > size[0] { size[0] as f32 / size[1] as f32 } else { 1.0 };
-        let g = (f.shade * 255.0) as u8;
+        let g = (f.shade * if front { 255.0 } else { 160.0 }) as u8;
         let color = Color32::from_rgb(g, g, g);
         let mut mesh = Mesh::with_texture(id);
         for i in 0..4 {
@@ -219,10 +244,15 @@ pub fn paint(
         }
         mesh.add_triangle(0, 1, 2);
         mesh.add_triangle(0, 2, 3);
-        drawn.push((depth, mesh));
+        let key = match groups.get(&f.group) {
+            // (상자 깊이 + 덧씌움, 뒷면 먼저, 면 깊이)
+            Some((sum, n)) if model.mob => (sum / n + f.bias, if front { 1.0 } else { 0.0 }, depth),
+            _ => (depth, 0.0, 0.0),
+        };
+        drawn.push((key, mesh));
     }
     // 먼 것부터 그린다 (카메라는 +z 쪽에 있음)
-    drawn.sort_by(|a, b| a.0.total_cmp(&b.0));
+    drawn.sort_by(|a, b| a.0.0.total_cmp(&b.0.0).then(a.0.1.total_cmp(&b.0.1)).then(a.0.2.total_cmp(&b.0.2)));
     for (_, m) in drawn {
         painter.add(egui::Shape::mesh(m));
     }
@@ -253,6 +283,14 @@ mod tests {
         assert_eq!(m.faces[1].tex, "assets/minecraft/textures/block/oak_log_top.png");
         // north 면 UV 가 90도 돌아감
         assert_eq!(m.faces[0].uv[0], [0.0, 1.0]);
+    }
+
+    #[test]
+    fn sprite_texture_object() {
+        let glass = json!({"parent": "minecraft:block/cube_all", "textures": {"all": {"force_translucent": true, "sprite": "minecraft:block/cyan_stained_glass"}}});
+        let cube_all = json!({"elements": [{"from": [0, 0, 0], "to": [16, 16, 16], "faces": {"north": {"texture": "#all"}}}]});
+        let m = build(&glass, &|p: &str| (p.ends_with("block/cube_all.json")).then(|| cube_all.clone()));
+        assert_eq!(m.faces[0].tex, "assets/minecraft/textures/block/cyan_stained_glass.png");
     }
 
     #[test]

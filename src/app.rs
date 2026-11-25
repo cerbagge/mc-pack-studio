@@ -1,7 +1,9 @@
 //! 화면 구성: 왼쪽 사이드바(카테고리) + 오른쪽 작업 영역 + 하단 상태 줄.
 
 use crate::cem::{self, Preset};
+use crate::download;
 use crate::give::{self, GiveSpec};
+use crate::mobs;
 use crate::model::{self, ImportedModel, ItemMode};
 use crate::nbt::NbtView;
 use crate::pack::{self, CEM_ENTITIES, Pack, Vanilla, read_json};
@@ -38,6 +40,15 @@ const CATS: [(Cat, &str); 7] = [
 const GROUPS: [&str; 4] = ["블록", "아이템", "엔티티", "효과"];
 
 pub struct App {
+    /// 시작 화면을 보여 주는 중
+    home: bool,
+    /// 최근에 연 팩 폴더 (최신순)
+    recent: Vec<PathBuf>,
+    /// 공식 정식 버전 목록 (id, 버전 정보 url)
+    releases: Vec<(String, String)>,
+    releases_rx: Option<std::sync::mpsc::Receiver<Result<Vec<(String, String)>, String>>>,
+    /// jar 내려받기 진행 상황
+    dl: download::Shared,
     cat: Cat,
     ver_idx: usize,
     custom_fmt: String,
@@ -149,13 +160,35 @@ impl App {
             enchant_text: String::new(),
             cmd_text: String::new(),
             nbt: NbtView::default(),
+            home: true,
+            recent: load_recent(),
+            releases: download::local_releases(),
+            releases_rx: None,
+            dl: Default::default(),
         };
+        if app.releases.is_empty() {
+            // 런처가 받아 둔 버전 목록이 없으면 서버에서 받아 온다
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(download::fetch_releases());
+            });
+            app.releases_rx = Some(rx);
+        }
         if let Some((id, path)) = app.jars.first().cloned() {
             app.select_jar(&id, &path);
+        }
+        // 화면 점검용: MCPS_DOWNLOAD=1.21.5 이면 시작하자마자 그 버전을 내려받는다
+        if let Ok(id) = std::env::var("MCPS_DOWNLOAD") {
+            if let Some((_, path)) = app.jars.iter().find(|(i, _)| *i == id).cloned() {
+                app.select_jar(&id, &path);
+            } else if let Some((_, url)) = app.releases.iter().find(|(i, _)| *i == id).cloned() {
+                download::start(id, url, app.dl.clone());
+            }
         }
         // 화면 점검용: MCPS_START_TAB=0..6 이면 그 카테고리로 시작
         if let Some(i) = std::env::var("MCPS_START_TAB").ok().and_then(|v| v.parse::<usize>().ok()) {
             app.cat = CATS.get(i).map(|c| c.0).unwrap_or(Cat::Items);
+            app.home = false;
         }
         // 화면 점검용: MCPS_SELECT=1/diamond_sword 처럼 시작할 때 고를 항목
         if let Some((g, n)) = std::env::var("MCPS_SELECT").ok().and_then(|v| v.split_once('/').map(|(g, n)| (g.parse::<usize>().ok(), n.to_string()))) {
@@ -291,6 +324,19 @@ impl App {
     /// 같은 몹의 스폰알 → 같은 이름의 아이템(보트·광산 수레 등) 순으로 찾는다.
     fn entity_icon(&self, name: &str) -> Option<Model> {
         let (p, v) = (self.pack.as_ref(), self.vanilla.as_ref());
+        // 상자 구성을 아는 몹은 실제 모양으로 그린다
+        if let Some(kind) = mobs::kind_for(name) {
+            let tex = |n: &str| {
+                let path = entity_texture(n);
+                let (w, h) = mobs::png_size(&pack::read_asset(p, v, &path)?)?;
+                Some(mobs::Tex { path, w, h })
+            };
+            if let Some(t) = tex(name) {
+                let dir = name.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
+                let wool = if kind == mobs::Kind::Sheep { tex(&format!("{dir}sheep_wool")).or_else(|| tex(&format!("{dir}sheep_fur"))) } else { None };
+                return Some(mobs::build(kind, &t, wool.as_ref()));
+            }
+        }
         let load = |path: &str| read_json(p, v, path);
         let mut cands: Vec<String> = name.rsplit('/').map(|c| if c == "armorstand" { "armor_stand".into() } else { c.to_string() }).collect();
         cands.dedup();
@@ -399,6 +445,7 @@ fn first_model_ref(v: &Value) -> Option<String> {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.poll_downloads(ui.ctx());
         // 상태 줄
         egui::Panel::bottom("status")
             .exact_size(26.0)
@@ -417,14 +464,22 @@ impl eframe::App for App {
                 });
             });
 
+        if self.home {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::SURFACE_0).inner_margin(Margin::same(36))).show(ui, |ui| self.ui_home(ui));
+            return;
+        }
+
         // 사이드바
         egui::Panel::left("sidebar")
             .exact_size(theme::SIDEBAR_WIDTH)
             .resizable(false)
             .frame(egui::Frame::new().fill(theme::SURFACE_1).inner_margin(Margin { left: 24, right: 24, top: 36, bottom: 24 }))
             .show(ui, |ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-                theme::shadow_text(ui.painter(), r.center(), egui::Align2::CENTER_CENTER, "마크 팩 스튜디오", theme::font_display(), theme::INK);
+                let (r, title) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                theme::shadow_text(ui.painter(), r.center(), egui::Align2::CENTER_CENTER, "마크 팩 스튜디오", theme::font_display(), if title.hovered() { theme::ACCENT_TEXT } else { theme::INK });
+                if title.on_hover_text("처음 화면").clicked() {
+                    self.home = true;
+                }
                 ui.add_space(theme::SPACE_7 - 8.0);
                 ui.spacing_mut().item_spacing.y = theme::SPACE_6 - 8.0;
                 for (cat, label) in CATS {
@@ -471,6 +526,312 @@ impl eframe::App for App {
                 }
             });
     }
+}
+
+// ───────────────────────── 시작 화면 ─────────────────────────
+impl App {
+    fn ui_home(&mut self, ui: &mut Ui) {
+        let width = 760.0_f32.min(ui.available_width());
+        let card = vec2((width - theme::SPACE_6) / 2.0, 104.0);
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.12).min(90.0));
+            ui.set_max_width(width);
+            ui.label(RichText::new("마크 팩 스튜디오").font(egui::FontId::new(32.0, theme::bold())));
+            ui.add_space(theme::SPACE_2);
+            theme::muted(ui, &format!("v{}", env!("CARGO_PKG_VERSION")));
+            ui.add_space(theme::SPACE_6);
+            // 게임 버전: 고른 버전의 jar 로 목록·아이콘·이름을 보여 준다. 없는 버전은 공식 서버에서 내려받는다.
+            let entries = self.version_entries();
+            let labels: Vec<String> = entries.iter().map(|(id, path, _)| if path.is_some() { id.clone() } else { format!("{id}   ·   내려받기") }).collect();
+            let current = self.vanilla.as_ref().map(|v| v.path.clone());
+            let sel = entries.iter().position(|(_, p, _)| p.is_some() && *p == current);
+            let text = sel.map(|i| format!("게임 버전  {}", entries[i].0)).unwrap_or_else(|| "게임 버전 선택".into());
+            if let Some(i) = theme::dropdown(ui, "home-version", &text, 320.0, &labels, sel) {
+                let (id, path, url) = entries[i].clone();
+                match (path, url) {
+                    (Some(p), _) => self.select_jar(&id, &p),
+                    (None, Some(u)) => {
+                        if matches!(&*self.dl.lock().unwrap(), Some(download::State::Running { .. })) {
+                            self.fail("오류: 이미 다른 버전을 내려받는 중입니다.");
+                        } else {
+                            download::start(id, u, self.dl.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let running = self.dl.lock().unwrap().clone();
+            if let Some(download::State::Running { id, done, total }) = running {
+                let mb = |b: u64| b as f64 / 1_048_576.0;
+                theme::muted(ui, &format!("{id} 내려받는 중  {:.1} / {:.1} MB", mb(done), mb(total)));
+            }
+            ui.add_space(theme::SPACE_6);
+
+            let mut pick: Option<usize> = None;
+            let items = [
+                ("새 리소스팩 만들기", "빈 폴더에 새 팩을 만듭니다"),
+                ("기존 리소스팩 열기", "pack.mcmeta 가 있는 폴더를 엽니다"),
+                ("파일 열어서 작업하기", "PNG · bbmodel · json · jem · dat · nbt"),
+                ("팩 없이 둘러보기", "게임 아이템과 블록을 먼저 살펴봅니다"),
+            ];
+            for row in 0..2 {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = theme::SPACE_6;
+                    for i in row * 2..row * 2 + 2 {
+                        let (r, resp) = ui.allocate_exact_size(card, Sense::click());
+                        let r = r.shrink2(vec2(2.0, 4.0));
+                        let kind = if i == 0 { Kind::On } else { Kind::Normal };
+                        theme::paint_block(ui.painter(), r, kind, resp.hovered(), resp.is_pointer_button_down_on());
+                        let p = ui.painter();
+                        let sub = if i == 0 { theme::ON_ACCENT } else { theme::INK_MUTED };
+                        theme::shadow_text(p, pos2(r.min.x + 22.0, r.center().y - 13.0), egui::Align2::LEFT_CENTER, items[i].0, egui::FontId::new(19.0, theme::bold()), theme::INK);
+                        theme::shadow_text(p, pos2(r.min.x + 22.0, r.center().y + 16.0), egui::Align2::LEFT_CENTER, items[i].1, theme::font_body(), sub);
+                        if resp.clicked() {
+                            pick = Some(i);
+                        }
+                    }
+                });
+                ui.add_space(theme::SPACE_5);
+            }
+            match pick {
+                Some(0) => {
+                    if self.pick_and_create_pack() {
+                        self.cat = Cat::Pack;
+                        self.home = false;
+                    }
+                }
+                Some(1) => {
+                    if let Some(dir) = rfd::FileDialog::new().set_title("pack.mcmeta 가 있는 폴더 선택").pick_folder() {
+                        if self.open_pack_at(&dir) {
+                            self.cat = Cat::Items;
+                            self.home = false;
+                        }
+                    }
+                }
+                Some(2) => {
+                    let f = rfd::FileDialog::new()
+                        .add_filter("작업 파일", &["png", "bbmodel", "json", "jem", "dat", "nbt", "dat_old", "mcmeta"])
+                        .pick_file();
+                    if let Some(f) = f {
+                        if self.open_work_file(ui.ctx(), &f) {
+                            self.home = false;
+                        }
+                    }
+                }
+                Some(_) => {
+                    self.cat = Cat::Items;
+                    self.home = false;
+                }
+                None => {}
+            }
+
+            if !self.recent.is_empty() {
+                ui.add_space(theme::SPACE_5);
+                theme::section(ui, "최근 작업");
+                let mut open: Option<PathBuf> = None;
+                for dir in self.recent.clone() {
+                    let (r, resp) = ui.allocate_exact_size(vec2(width, 52.0), Sense::click());
+                    let p = ui.painter();
+                    theme::notched_fill(p, r.shrink2(vec2(0.0, 2.0)), theme::NOTCH_SM, if resp.hovered() { theme::SURFACE_3 } else { theme::SURFACE_1 });
+                    let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    theme::shadow_text(p, pos2(r.min.x + 16.0, r.center().y - 9.0), egui::Align2::LEFT_CENTER, &name, theme::font_label(), theme::INK);
+                    theme::shadow_text(p, pos2(r.min.x + 16.0, r.center().y + 11.0), egui::Align2::LEFT_CENTER, &dir.display().to_string(), theme::font_small(), theme::INK_MUTED);
+                    if resp.clicked() {
+                        open = Some(dir);
+                    }
+                }
+                if let Some(dir) = open {
+                    if self.open_pack_at(&dir) {
+                        self.cat = Cat::Items;
+                        self.home = false;
+                    }
+                }
+            }
+        });
+    }
+
+    /// 드롭다운에 보일 버전: (id, 설치된 jar, 내려받을 버전 정보 url). 버전 번호 높은 순.
+    fn version_entries(&self) -> Vec<(String, Option<PathBuf>, Option<String>)> {
+        let mut v: Vec<(String, Option<PathBuf>, Option<String>)> = self.jars.iter().map(|(id, p)| (id.clone(), Some(p.clone()), None)).collect();
+        for (id, url) in &self.releases {
+            if !self.jars.iter().any(|(i, _)| i == id) {
+                v.push((id.clone(), None, Some(url.clone())));
+            }
+        }
+        v.sort_by(|a, b| download::sort_key(&b.0).cmp(&download::sort_key(&a.0)).then(a.0.cmp(&b.0)));
+        v
+    }
+
+    /// 버전 목록 받기·jar 내려받기 진행 상황을 반영한다
+    fn poll_downloads(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.releases_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.releases_rx = None;
+                match r {
+                    Ok(list) => self.releases = list,
+                    Err(e) => self.fail(format!("오류: 버전 목록을 받지 못했습니다 ({e})")),
+                }
+            }
+        }
+        let state = self.dl.lock().unwrap().clone();
+        match state {
+            Some(download::State::Running { id, done, total }) => {
+                let pct = if total > 0 { done as f64 * 100.0 / total as f64 } else { 0.0 };
+                self.ok(format!("{id} 클라이언트를 Mojang 서버에서 내려받는 중입니다 ({pct:.0}%)."));
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            Some(download::State::Done { id, path }) => {
+                *self.dl.lock().unwrap() = None;
+                self.jars = pack::installed_jars();
+                self.select_jar(&id, &path);
+            }
+            Some(download::State::Failed { id, err }) => {
+                *self.dl.lock().unwrap() = None;
+                self.fail(format!("오류: {id} 내려받기 실패 ({err})"));
+            }
+            None => {}
+        }
+    }
+
+    /// 폴더를 골라 새 팩을 만든다
+    fn pick_and_create_pack(&mut self) -> bool {
+        let Some(dir) = rfd::FileDialog::new().set_title("새 리소스팩을 만들 빈 폴더 선택").pick_folder() else {
+            return false;
+        };
+        let ver = self.ver();
+        match Pack::create(&dir, &self.pack_desc, &ver, self.fmt()) {
+            Ok(p) => {
+                self.pack = Some(p);
+                self.load_pack_lang();
+                self.remember_pack(&dir);
+                self.ok(format!("{} 에 새 리소스팩을 만들었습니다.", dir.display()));
+                true
+            }
+            Err(e) => {
+                self.fail(format!("오류: {e}"));
+                false
+            }
+        }
+    }
+
+    fn open_pack_at(&mut self, dir: &std::path::Path) -> bool {
+        match Pack::open(dir) {
+            Ok((p, desc, fmt)) => {
+                self.pack = Some(p);
+                self.load_pack_lang();
+                self.pack_desc = desc;
+                if let Some(f) = fmt {
+                    self.ver_idx = versions::index_for_format(f);
+                }
+                self.tex.clear();
+                self.icons.clear();
+                self.remember_pack(dir);
+                self.ok(format!("{} 팩을 열었습니다.", dir.display()));
+                true
+            }
+            Err(e) => {
+                self.fail(format!("오류: {e}"));
+                false
+            }
+        }
+    }
+
+    /// 확장자에 맞는 편집 화면으로 파일을 연다
+    fn open_work_file(&mut self, ctx: &egui::Context, f: &std::path::Path) -> bool {
+        let ext = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        match ext.as_str() {
+            "png" => {
+                if self.import_png(f) {
+                    self.cat = Cat::Pixel;
+                    return true;
+                }
+            }
+            "bbmodel" | "json" => match model::import_model(f) {
+                Ok(m) => {
+                    self.ok(format!("{} 을(를) 불러왔습니다 (텍스처 {}개).", f.display(), m.textures.len()));
+                    self.build_preview(ctx, &m);
+                    self.imported = Some(m);
+                    if self.target_kind == 2 {
+                        self.target_kind = 1;
+                    }
+                    self.cat = Cat::Model;
+                    return true;
+                }
+                Err(e) => self.fail(format!("오류: {e}")),
+            },
+            "jem" => {
+                self.ok(format!("{} 을(를) 골랐습니다.", f.display()));
+                self.jem_path = Some(f.to_path_buf());
+                self.target_kind = 2;
+                self.cat = Cat::Model;
+                return true;
+            }
+            "dat" | "nbt" | "dat_old" => {
+                let r = self.nbt.open(f.to_path_buf());
+                let ok = r.is_ok();
+                self.report(r);
+                if ok {
+                    self.cat = Cat::Nbt;
+                    return true;
+                }
+            }
+            "mcmeta" => {
+                if let Some(dir) = f.parent() {
+                    if self.open_pack_at(dir) {
+                        self.cat = Cat::Items;
+                        return true;
+                    }
+                }
+            }
+            _ => self.fail(format!("오류: {} 은(는) 열 수 없는 형식입니다.", f.display())),
+        }
+        false
+    }
+
+    /// 바깥 PNG 를 픽셀 편집기로 가져온다
+    fn import_png(&mut self, f: &std::path::Path) -> bool {
+        let rel = if self.pixel_path.trim().is_empty() { format!("assets/minecraft/textures/item/{}.png", model::sanitize(&f.file_stem().unwrap_or_default().to_string_lossy())) } else { self.pixel_path.trim().to_string() };
+        match std::fs::read(f).map_err(|e| e.to_string()).and_then(|b| self.pixel.load(&rel, &b, None)) {
+            Ok(()) => {
+                self.pixel_path = rel;
+                self.pixel.dirty = true;
+                self.ok(format!("{} 을(를) 가져왔습니다.", f.display()));
+                true
+            }
+            Err(e) => {
+                self.fail(format!("오류: {e}"));
+                false
+            }
+        }
+    }
+
+    /// 최근 작업 목록 맨 앞에 넣고 저장한다 (최대 8개)
+    fn remember_pack(&mut self, dir: &std::path::Path) {
+        self.recent.retain(|d| d != dir);
+        self.recent.insert(0, dir.to_path_buf());
+        self.recent.truncate(8);
+        if let Some(path) = recent_file() {
+            let list: Vec<String> = self.recent.iter().map(|d| d.display().to_string()).collect();
+            let _ = std::fs::create_dir_all(path.parent().unwrap());
+            let _ = std::fs::write(path, serde_json::to_string_pretty(&list).unwrap_or_default());
+        }
+    }
+}
+
+fn recent_file() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join("mc-pack-studio").join("recent.json"))
+}
+
+/// 저장된 최근 작업 목록 (지금은 없는 폴더는 뺀다)
+fn load_recent() -> Vec<PathBuf> {
+    recent_file()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|d| d.join("pack.mcmeta").exists())
+        .collect()
 }
 
 // ───────────────────────── 아이템 목록 ─────────────────────────
@@ -600,7 +961,8 @@ impl App {
                 let can_save = self.pack.is_some() && ver.json_names();
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(can_save, |ui| {
-                        if theme::block_button(ui, "팩에 이름 저장", Kind::On, None).clicked() {
+                        let why = if self.pack.is_none() { "팩을 먼저 열거나 만들어야 저장할 수 있습니다" } else { "1.13 이상 버전에서만 저장할 수 있습니다" };
+                        if theme::block_button(ui, "팩에 이름 저장", Kind::On, None).on_disabled_hover_text(why).clicked() {
                             let v = self.name_edit.trim().to_string();
                             let r = self.save_lang_name(g, name, Some(v));
                             self.report(r);
@@ -834,35 +1196,11 @@ impl App {
                     }
                     ui.horizontal(|ui| {
                         if theme::block_button(ui, "새 팩 만들기", Kind::Normal, None).clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().set_title("새 리소스팩을 만들 빈 폴더 선택").pick_folder() {
-                                let ver = self.ver();
-                                let r = Pack::create(&dir, &self.pack_desc, &ver, self.fmt());
-                                match r {
-                                    Ok(p) => {
-                                        self.pack = Some(p);
-                                        self.load_pack_lang();
-                                        self.ok(format!("{} 에 새 리소스팩을 만들었습니다.", dir.display()));
-                                    }
-                                    Err(e) => self.fail(format!("오류: {e}")),
-                                }
-                            }
+                            self.pick_and_create_pack();
                         }
                         if theme::block_button(ui, "기존 팩 열기", Kind::Normal, None).clicked() {
                             if let Some(dir) = rfd::FileDialog::new().set_title("pack.mcmeta 가 있는 폴더 선택").pick_folder() {
-                                match Pack::open(&dir) {
-                                    Ok((p, desc, fmt)) => {
-                                        self.pack = Some(p);
-                                        self.load_pack_lang();
-                                        self.pack_desc = desc;
-                                        if let Some(f) = fmt {
-                                            self.ver_idx = versions::index_for_format(f);
-                                        }
-                                        self.tex.clear();
-                                        self.icons.clear();
-                                        self.ok(format!("{} 팩을 열었습니다.", dir.display()));
-                                    }
-                                    Err(e) => self.fail(format!("오류: {e}")),
-                                }
+                                self.open_pack_at(&dir);
                             }
                         }
                     });
@@ -1152,15 +1490,7 @@ impl App {
             }
             if theme::block_button(ui, "PNG 가져오기", Kind::Normal, None).clicked() {
                 if let Some(f) = rfd::FileDialog::new().add_filter("PNG", &["png"]).pick_file() {
-                    let rel = if self.pixel_path.trim().is_empty() { format!("assets/minecraft/textures/item/{}.png", model::sanitize(&f.file_stem().unwrap_or_default().to_string_lossy())) } else { self.pixel_path.trim().to_string() };
-                    match std::fs::read(&f).map_err(|e| e.to_string()).and_then(|b| self.pixel.load(&rel, &b, None)) {
-                        Ok(()) => {
-                            self.pixel_path = rel;
-                            self.pixel.dirty = true;
-                            self.ok(format!("{} 을(를) 가져왔습니다.", f.display()));
-                        }
-                        Err(e) => self.fail(format!("오류: {e}")),
-                    }
+                    self.import_png(&f);
                 }
             }
             if self.pixel.is_open() {

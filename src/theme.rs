@@ -114,6 +114,8 @@ pub fn install(ctx: &egui::Context) {
     style.spacing.button_padding = vec2(SPACE_3, SPACE_1);
     // 입력 칸·콤보 상자·숫자 칸도 블록과 같은 높이로 맞춘다
     style.spacing.interact_size.y = BLOCK_HEIGHT;
+    // 떠 있는 스크롤바는 마우스가 다가갈 때마다 나타났다 사라져서 깜빡여 보인다 → 항상 보이는 고정 막대
+    style.spacing.scroll = egui::style::ScrollStyle::solid();
 
     let v = &mut style.visuals;
     *v = egui::Visuals::dark();
@@ -217,6 +219,8 @@ pub fn block_button(ui: &mut Ui, label: &str, kind: Kind, width: Option<f32>) ->
     let (rect, resp) = ui.allocate_exact_size(vec2(w + 4.0, BLOCK_HEIGHT + 8.0), Sense::click());
     let r = Rect::from_min_size(rect.min + vec2(2.0, 4.0), vec2(w, BLOCK_HEIGHT));
     let enabled = ui.is_enabled();
+    // 비활성 버튼은 초록·빨강 대신 회색 블록으로 그려서 누를 수 없다는 것을 보여 준다
+    let kind = if enabled { kind } else { Kind::Normal };
     let pressed = enabled && resp.is_pointer_button_down_on();
     paint_block(ui.painter(), r, kind, enabled && resp.hovered(), pressed);
     let color = match kind {
