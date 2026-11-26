@@ -111,6 +111,8 @@ pub struct App {
     skin_slim: bool,
     skin_yaw: f32,
     skin_pitch: f32,
+    /// 스킨 3D 미리보기를 깊이 버퍼로 그린 텍스처
+    skin_view: Option<egui::TextureHandle>,
     pixel_path: String,
     // 몹 애니메이션
     mob: String,
@@ -174,6 +176,7 @@ impl App {
             skin_slim: false,
             skin_yaw: 0.6,
             skin_pitch: 0.25,
+            skin_view: None,
             pixel_path: String::new(),
             mob: "pig".into(),
             jem: None,
@@ -227,6 +230,9 @@ impl App {
         }
         if let Ok(k) = std::env::var("MCPS_SKIN") {
             app.new_skin(k == "alex");
+            if let Some(y) = std::env::var("MCPS_SKIN_YAW").ok().and_then(|v| v.parse().ok()) {
+                app.skin_yaw = y;
+            }
             app.cat = Cat::Skin;
             app.home = false;
         }
@@ -667,6 +673,8 @@ struct NewPack {
     desc: String,
     /// 이 폴더 아래에 이름으로 된 폴더를 만든다
     parent: PathBuf,
+    /// 대상 마인크래프트 버전 (VERSIONS 의 위치)
+    ver_idx: usize,
 }
 
 /// parent 아래에서 비어 있는(또는 없는) 폴더 이름을 고른다: name, name (2), name (3) …
@@ -1062,7 +1070,7 @@ impl App {
                 }
                 ui.add_space(theme::SPACE_5);
                 let mut model = usize::from(self.skin_slim);
-                if theme::segmented(ui, &mut model, &["클래식 (팔 4px)", "슬림 (팔 3px)"]) {
+                if theme::segmented(ui, &mut model, &["클래식·와이드 (팔 4px)", "슬림 (팔 3px)"]) {
                     self.skin_slim = model == 1;
                 }
                 ui.add_space(theme::SPACE_5);
@@ -1101,7 +1109,6 @@ impl App {
 
     fn skin_preview(&mut self, ui: &mut Ui, width: f32) {
         let Some((w, h)) = self.skin.image().map(|i| (i.width(), i.height())) else { return };
-        let id = self.skin.texture_id();
         let slim = self.skin_slim;
         theme::panel(ui, width, |ui| {
             theme::section(ui, "3D 미리보기");
@@ -1110,12 +1117,26 @@ impl App {
             ui.painter().rect_filled(r, 0.0, theme::SURFACE_0);
             if resp.dragged() {
                 let d = resp.drag_delta();
-                self.skin_yaw += d.x * 0.01;
+                self.skin_yaw -= d.x * 0.01;
                 self.skin_pitch = (self.skin_pitch + d.y * 0.01).clamp(-1.2, 1.2);
             }
             let model = mobs::build(mobs::Kind::Player { slim }, &mobs::Tex { path: "skin".into(), w: w as f32, h: h as f32 }, None);
-            let mut get = |p: &str| if p == "skin" { id.map(|i| (i, [w as usize, h as usize])) } else { None };
-            preview3d::paint(&ui.painter_at(r), r.shrink(12.0), &model, self.skin_yaw, self.skin_pitch, &mut get);
+            // 겉옷 층이 몸통·팔과 겹치므로 깊이 버퍼로 그린다 (화면 픽셀 크기로)
+            let inner = r.shrink(12.0);
+            let ppp = ui.ctx().pixels_per_point();
+            let (iw, ih) = ((inner.width() * ppp) as u32, (inner.height() * ppp) as u32);
+            if let Some(img) = self.skin.image().filter(|_| iw > 0 && ih > 0).cloned() {
+                let get = |p: &str| (p == "skin").then_some(&img);
+                let out = preview3d::rasterize_depth(&model, iw, ih, self.skin_yaw, self.skin_pitch, &get);
+                let ci = egui::ColorImage::from_rgba_unmultiplied([iw as usize, ih as usize], out.as_raw());
+                match &mut self.skin_view {
+                    Some(t) => t.set(ci, egui::TextureOptions::NEAREST),
+                    None => self.skin_view = Some(ui.ctx().load_texture("skin-view", ci, egui::TextureOptions::NEAREST)),
+                }
+                if let Some(t) = &self.skin_view {
+                    ui.painter_at(r).image(t.id(), inner, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
+                }
+            }
             ui.add_space(theme::SPACE_3);
             theme::muted(ui, "끌어서 돌려 보기");
             ui.add_space(theme::SPACE_5);
@@ -1237,8 +1258,10 @@ impl App {
                 ("기존 리소스팩 열기", "pack.mcmeta 가 있는 폴더를 엽니다"),
                 ("파일 열어서 작업하기", "PNG · bbmodel · json · jem · dat · nbt"),
                 ("팩 없이 둘러보기", "게임 아이템과 블록을 먼저 살펴봅니다"),
+                ("클래식 스킨 만들기", "와이드 모델 · 팔 4px (스티브)"),
+                ("슬림 스킨 만들기", "슬림 모델 · 팔 3px (알렉스)"),
             ];
-            for row in 0..2 {
+            for row in 0..3 {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = theme::SPACE_6;
                     for i in row * 2..row * 2 + 2 {
@@ -1278,6 +1301,11 @@ impl App {
                             self.home = false;
                         }
                     }
+                }
+                Some(i @ (4 | 5)) => {
+                    self.new_skin(i == 5);
+                    self.cat = Cat::Skin;
+                    self.home = false;
                 }
                 Some(_) => {
                     self.cat = Cat::Items;
@@ -1366,7 +1394,7 @@ impl App {
             .or_else(dirs::document_dir)
             .unwrap_or_else(|| PathBuf::from("."));
         let desc = if self.pack_desc.trim().is_empty() { "마크 팩 스튜디오로 만든 리소스팩".to_string() } else { self.pack_desc.clone() };
-        self.new_pack = Some(NewPack { name: "내 리소스팩".into(), desc, parent });
+        self.new_pack = Some(NewPack { name: "내 리소스팩".into(), desc, parent, ver_idx: self.ver_idx });
     }
 
     fn new_pack_window(&mut self, ctx: &egui::Context) {
@@ -1384,6 +1412,16 @@ impl App {
             ui.add_space(theme::SPACE_3);
             theme::section(ui, "설명");
             ui.add(egui::TextEdit::singleline(&mut np.desc).desired_width(w).min_size(vec2(w, theme::BLOCK_HEIGHT)).align(egui::Align2::LEFT_CENTER));
+            ui.add_space(theme::SPACE_3);
+            theme::section(ui, "대상 버전");
+            {
+                // 최신 버전이 위에 오도록 뒤집어서 보여 준다 (팩 정보의 대상 버전과 같은 목록)
+                let n = VERSIONS.len();
+                let labels: Vec<String> = VERSIONS.iter().rev().map(|v| format!("{}  (format {})", v.label, v.format.0)).collect();
+                if let Some(i) = theme::dropdown(ui, "newpack-ver", VERSIONS[np.ver_idx].label, w, &labels, Some(n - 1 - np.ver_idx)) {
+                    np.ver_idx = n - 1 - i;
+                }
+            }
             ui.add_space(theme::SPACE_3);
             theme::section(ui, "저장 위치");
             ui.horizontal(|ui| {
@@ -1412,6 +1450,15 @@ impl App {
         });
         if create {
             let desc = np.desc.clone();
+            if np.ver_idx != self.ver_idx {
+                self.ver_idx = np.ver_idx;
+                self.icons.clear();
+                self.icon_tex.clear();
+                self.decoded.clear();
+                self.rebuild_lists();
+            }
+            // 새 팩은 고른 버전의 기본 포맷 번호로 만든다
+            self.custom_fmt.clear();
             let ver = self.ver();
             match Pack::create(&target, &desc, &ver, self.fmt()) {
                 Ok(p) => {

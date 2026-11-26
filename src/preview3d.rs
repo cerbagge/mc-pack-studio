@@ -216,10 +216,11 @@ pub fn paint(
 }
 
 /// 그릴 순서(먼 것부터)로 정렬한 면: (면 번호, 화면 좌표 4개, 앞면 여부). 몹이 아니면 뒷면은 뺀다.
-fn ordered_faces(model: &Model, center: Pos2, scale: f32, yaw: f32, pitch: f32) -> Vec<(usize, [Pos2; 4], bool)> {
+/// 모델 좌표 → (화면 좌표, 깊이). 깊이는 클수록 카메라에 가깝다.
+fn projector(center: Pos2, scale: f32, yaw: f32, pitch: f32) -> impl Fn(V3) -> (Pos2, f32) {
     let (sy, cy) = yaw.sin_cos();
     let (sp, cp) = pitch.sin_cos();
-    let project = |p: V3| -> (Pos2, f32) {
+    move |p: V3| {
         let x = p[0] - 8.0;
         let y = p[1] - 8.0;
         let z = p[2] - 8.0;
@@ -228,7 +229,11 @@ fn ordered_faces(model: &Model, center: Pos2, scale: f32, yaw: f32, pitch: f32) 
         let y2 = y * cp - z1 * sp;
         let z2 = y * sp + z1 * cp;
         (pos2(center.x + x1 * scale, center.y - y2 * scale), z2)
-    };
+    }
+}
+
+fn ordered_faces(model: &Model, center: Pos2, scale: f32, yaw: f32, pitch: f32) -> Vec<(usize, [Pos2; 4], bool)> {
+    let project = projector(center, scale, yaw, pitch);
     let projected: Vec<([(Pos2, f32); 4], f32)> = model
         .faces
         .iter()
@@ -324,6 +329,61 @@ pub fn rasterize(model: &Model, size: u32, yaw: f32, pitch: f32, tex: &mut dyn F
                     let tx = ((u * w).floor().max(0.0) as u32).min(img.width() - 1);
                     let ty = ((v * h).floor().max(0.0) as u32).min(img.height() - 1);
                     blend(&mut out, px, py, img.get_pixel(tx, ty).0, shade);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 깊이 버퍼로 그린다. 겉옷 층처럼 겹친 상자도 앞뒤가 정확하고, 투명한 픽셀은 뒤를 가리지 않는다.
+/// (paint 와 같은 크기 비율: 짧은 변 / 28)
+pub fn rasterize_depth<'t>(model: &Model, w: u32, h: u32, yaw: f32, pitch: f32, tex: &dyn Fn(&str) -> Option<&'t image::RgbaImage>) -> image::RgbaImage {
+    let mut out = image::RgbaImage::new(w, h);
+    let mut zbuf = vec![f32::MIN; (w * h) as usize];
+    let project = projector(pos2(w as f32 / 2.0, h as f32 / 2.0), w.min(h) as f32 / 28.0, yaw, pitch);
+    for f in &model.faces {
+        let Some(img) = tex(&f.tex) else { continue };
+        let (tw, th) = (img.width() as f32, img.height() as f32);
+        let vscale = if th > tw { tw / th } else { 1.0 };
+        let pts = f.corners.map(&project);
+        let area = (pts[1].0.x - pts[0].0.x) * (pts[2].0.y - pts[0].0.y) - (pts[2].0.x - pts[0].0.x) * (pts[1].0.y - pts[0].0.y);
+        let shade = (f.shade * if area >= 0.0 { 255.0 } else { 160.0 }) as u32;
+        for tri in [[0usize, 1, 2], [0, 2, 3]] {
+            let ((a, za), (b, zb), (c, zc)) = (pts[tri[0]], pts[tri[1]], pts[tri[2]]);
+            let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+            if area.abs() < 1e-6 {
+                continue;
+            }
+            let (ua, ub, uc) = (f.uv[tri[0]], f.uv[tri[1]], f.uv[tri[2]]);
+            let minx = a.x.min(b.x).min(c.x).floor().max(0.0) as u32;
+            let maxx = (a.x.max(b.x).max(c.x).ceil().max(0.0) as u32).min(w);
+            let miny = a.y.min(b.y).min(c.y).floor().max(0.0) as u32;
+            let maxy = (a.y.max(b.y).max(c.y).ceil().max(0.0) as u32).min(h);
+            for py in miny..maxy {
+                for px in minx..maxx {
+                    let (x, y) = (px as f32 + 0.5, py as f32 + 0.5);
+                    let w0 = ((b.x - x) * (c.y - y) - (c.x - x) * (b.y - y)) / area;
+                    let w1 = ((c.x - x) * (a.y - y) - (a.x - x) * (c.y - y)) / area;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                        continue;
+                    }
+                    let z = w0 * za + w1 * zb + w2 * zc;
+                    let i = (py * w + px) as usize;
+                    if z <= zbuf[i] {
+                        continue;
+                    }
+                    let u = w0 * ua[0] + w1 * ub[0] + w2 * uc[0];
+                    let v = (w0 * ua[1] + w1 * ub[1] + w2 * uc[1]) * vscale;
+                    let tx = ((u * tw).floor().max(0.0) as u32).min(img.width() - 1);
+                    let ty = ((v * th).floor().max(0.0) as u32).min(img.height() - 1);
+                    let texel = img.get_pixel(tx, ty).0;
+                    if texel[3] == 0 {
+                        continue;
+                    }
+                    zbuf[i] = z;
+                    blend(&mut out, px, py, texel, shade);
                 }
             }
         }

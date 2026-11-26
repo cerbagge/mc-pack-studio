@@ -18,8 +18,17 @@ pub struct PixelEditor {
     redo: Vec<(String, RgbaImage)>,
     pub tool: usize,
     pub color: Color32,
+    /// 보조 색 (우클릭으로 칠한다)
+    pub color2: Color32,
     recent: Vec<Color32>,
     zoom: f32,
+    /// 휠(가운데 버튼) 드래그로 옮긴 캔버스 위치
+    pan: egui::Vec2,
+    panning: bool,
+    /// 이번 획을 우클릭(보조 색)으로 그리는지
+    stroke_alt: bool,
+    /// 색 선택 창이 보조 색을 고르는 중인지
+    picking_alt: bool,
     pub grid: bool,
     tex: Option<TextureHandle>,
     tex_dirty: bool,
@@ -51,8 +60,13 @@ impl Default for PixelEditor {
             redo: vec![],
             tool: 0,
             color: Color32::from_rgb(0x3c, 0x85, 0x27),
+            color2: Color32::WHITE,
             recent: vec![],
             zoom: 0.0,
+            pan: egui::Vec2::ZERO,
+            panning: false,
+            stroke_alt: false,
+            picking_alt: false,
             grid: true,
             tex: None,
             tex_dirty: true,
@@ -81,7 +95,7 @@ impl PixelEditor {
     pub fn load(&mut self, rel: &str, png: &[u8], mcmeta: Option<&[u8]>) -> Res<()> {
         self.used = None;
         let img = image::load_from_memory(png).map_err(err("PNG 읽기 실패"))?.to_rgba8();
-        *self = PixelEditor { color: self.color, recent: std::mem::take(&mut self.recent), tool: self.tool, grid: self.grid, ..Default::default() };
+        *self = PixelEditor { color: self.color, color2: self.color2, recent: std::mem::take(&mut self.recent), tool: self.tool, grid: self.grid, hide_frames: self.hide_frames, ..Default::default() };
         self.rel = rel.to_string();
         if let Some(meta) = mcmeta.and_then(|m| serde_json::from_slice::<Value>(m).ok()) {
             let a = &meta["animation"];
@@ -96,7 +110,7 @@ impl PixelEditor {
     }
 
     pub fn new_blank(&mut self, rel: &str, size: u32) {
-        *self = PixelEditor { color: self.color, recent: std::mem::take(&mut self.recent), ..Default::default() };
+        *self = PixelEditor { color: self.color, color2: self.color2, recent: std::mem::take(&mut self.recent), hide_frames: self.hide_frames, ..Default::default() };
         self.rel = rel.to_string();
         self.img = Some(RgbaImage::new(size, size));
         self.dirty = true;
@@ -129,12 +143,16 @@ impl PixelEditor {
     }
 
     /// 캔버스를 누른 순간
-    fn begin_stroke(&mut self, x: u32, y: u32) {
+    fn begin_stroke(&mut self, x: u32, y: u32, alt: bool) {
+        self.stroke_alt = alt;
         if self.tool != 3 {
             if let Some(img) = &self.img {
                 self.before = Some((TOOLS[self.tool].to_string(), img.clone(), self.dirty));
             }
-            self.use_color(self.color);
+            if self.tool != 1 {
+                let c = self.stroke_color();
+                self.remember(c);
+            }
         }
         self.stroke = true;
         self.apply_tool(x, y);
@@ -164,17 +182,18 @@ impl PixelEditor {
     }
 
     pub fn open_picker(&mut self) {
+        self.picking_alt = false;
         self.picker.open_with(self.color);
+    }
+
+    /// 이번 획에 쓰는 색 (좌클릭 = 주 색, 우클릭 = 보조 색)
+    fn stroke_color(&self) -> Color32 {
+        if self.stroke_alt { self.color2 } else { self.color }
     }
 
     /// 스킨 편집용: 프레임 패널을 숨긴 편집기
     pub fn for_skin() -> Self {
         PixelEditor { hide_frames: true, ..Default::default() }
-    }
-
-    /// 편집 중인 그림의 화면 텍스처 (ui() 를 부른 뒤 최신)
-    pub fn texture_id(&self) -> Option<egui::TextureId> {
-        self.tex.as_ref().map(|t| t.id())
     }
 
     pub fn image(&self) -> Option<&RgbaImage> {
@@ -207,6 +226,16 @@ impl PixelEditor {
 
     fn use_color(&mut self, c: Color32) {
         self.color = c;
+        self.remember(c);
+    }
+
+    fn use_color2(&mut self, c: Color32) {
+        self.color2 = c;
+        self.remember(c);
+    }
+
+    /// 최근 색 목록에 넣는다
+    fn remember(&mut self, c: Color32) {
         self.recent.retain(|x| *x != c);
         self.recent.insert(0, c);
         self.recent.truncate(16);
@@ -247,7 +276,7 @@ impl PixelEditor {
     fn apply_tool(&mut self, x: u32, y: u32) {
         let (x0, y0, w, h) = self.region();
         let (ax, ay) = (x0 + x, y0 + y);
-        let c = self.color;
+        let c = self.stroke_color();
         let img = self.img.as_mut().unwrap();
         match self.tool {
             0 => img.put_pixel(ax, ay, Rgba([c.r(), c.g(), c.b(), c.a()])),
@@ -255,7 +284,12 @@ impl PixelEditor {
             2 => flood(img, ax, ay, Rgba([c.r(), c.g(), c.b(), c.a()]), (x0, y0, w, h)),
             _ => {
                 let p = img.get_pixel(ax, ay).0;
-                self.use_color(Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]));
+                let picked = Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]);
+                if self.stroke_alt {
+                    self.use_color2(picked);
+                } else {
+                    self.use_color(picked);
+                }
                 self.tool = 0;
                 return;
             }
@@ -343,7 +377,11 @@ impl PixelEditor {
         ui.allocate_rect(area, Sense::hover());
 
         if let Some(c) = self.picker.show(ui.ctx(), &self.recent) {
-            self.use_color(c);
+            if self.picking_alt {
+                self.use_color2(c);
+            } else {
+                self.use_color(c);
+            }
         }
     }
 
@@ -366,18 +404,36 @@ impl PixelEditor {
                 self.tool = i;
             }
         }
-        // 현재 색 (누르면 색 선택 창)
-        let sw = Rect::from_center_size(pos2(col.center().x, col.min.y + 34.0 + TOOLS.len() as f32 * 60.0 + 12.0), vec2(48.0, 48.0));
-        let resp = ui.interact(sw, ui.scope_id().with("swatch"), Sense::click()).on_hover_text("색 선택");
+        // 주 색(앞, 좌클릭)과 보조 색(뒤, 우클릭). 누르면 그 색의 선택 창이 열린다.
+        let c = pos2(col.center().x, col.min.y + 34.0 + TOOLS.len() as f32 * 60.0 + 12.0);
+        let sw2 = Rect::from_center_size(c + vec2(8.0, 8.0), vec2(38.0, 38.0));
+        let sw = Rect::from_center_size(c - vec2(7.0, 7.0), vec2(38.0, 38.0));
+        // 보조 색을 먼저 등록해야 겹친 부분에서 주 색이 눌린다
+        let resp2 = ui.interact(sw2, ui.scope_id().with("swatch2"), Sense::click()).on_hover_text("보조 색 (우클릭으로 칠하기)");
+        let resp = ui.interact(sw, ui.scope_id().with("swatch"), Sense::click()).on_hover_text("주 색 (좌클릭으로 칠하기)");
         let p = ui.painter();
-        theme::notched_fill(p, sw.translate(vec2(0.0, 2.0)), theme::NOTCH_SM, theme::EDGE);
-        theme::checker(p, sw, 8.0);
-        theme::notched_fill(p, sw, theme::NOTCH_SM, self.color);
-        if resp.hovered() {
-            p.rect_stroke(sw.expand(2.0), 0.0, (2.0, theme::FOCUS), egui::StrokeKind::Outside);
+        for (r, color, hovered) in [(sw2, self.color2, resp2.hovered() && !resp.hovered()), (sw, self.color, resp.hovered())] {
+            theme::notched_fill(p, r.expand(2.0).translate(vec2(0.0, 2.0)), theme::NOTCH_SM, theme::EDGE);
+            theme::notched_fill(p, r.expand(2.0), theme::NOTCH_SM, theme::EDGE);
+            theme::checker(p, r, 8.0);
+            theme::notched_fill(p, r, theme::NOTCH_SM, color);
+            if hovered {
+                p.rect_stroke(r.expand(2.0), 0.0, (2.0, theme::FOCUS), egui::StrokeKind::Outside);
+            }
         }
-        if resp.clicked() {
+        // 오른쪽 위 빈칸의 바꾸기 단추: 주 색과 보조 색을 맞바꾼다
+        let sw_swap = Rect::from_min_max(pos2(sw.max.x + 1.0, sw.min.y - 2.0), pos2(sw2.max.x + 2.0, sw2.min.y - 1.0));
+        let resp_swap = ui.interact(sw_swap, ui.scope_id().with("swap"), Sense::click()).on_hover_text("주 색 ↔ 보조 색 바꾸기");
+        let ink = if resp_swap.hovered() { theme::FOCUS } else { theme::INK_MUTED };
+        paint_swap_icon(ui.painter(), sw_swap, ink);
+        if resp_swap.clicked() {
+            std::mem::swap(&mut self.color, &mut self.color2);
+        } else if resp.clicked() {
+            self.picking_alt = false;
             self.picker.open_with(self.color);
+        } else if resp2.clicked() {
+            self.picking_alt = true;
+            self.picker.open_with(self.color2);
         }
     }
 
@@ -388,7 +444,15 @@ impl PixelEditor {
             self.zoom = fit;
         }
         let size = vec2(w as f32 * self.zoom, h as f32 * self.zoom);
-        let rect = Rect::from_center_size(pos2(area.center().x, area.min.y + (area.height() - 30.0) / 2.0), size);
+        // 휠(가운데 버튼)을 누른 채 끌면 캔버스를 옮긴다
+        let (middle, delta) = ui.input(|i| (i.pointer.button_down(egui::PointerButton::Middle), i.pointer.delta()));
+        if middle && (self.panning || ui.rect_contains_pointer(area)) {
+            self.panning = true;
+            self.pan += delta;
+        } else {
+            self.panning = false;
+        }
+        let rect = Rect::from_center_size(pos2(area.center().x, area.min.y + (area.height() - 30.0) / 2.0) + self.pan, size);
         // 캔버스가 영역보다 크면 넘친 부분은 그리지 않으므로, 클릭도 보이는 부분에서만 받는다
         let resp = ui.interact(rect.intersect(area), ui.scope_id().with("canvas"), Sense::click_and_drag());
         let p = ui.painter_at(area);
@@ -418,12 +482,14 @@ impl PixelEditor {
             let cell = Rect::from_min_size(pos2(rect.min.x + hx as f32 * self.zoom, rect.min.y + hy as f32 * self.zoom), vec2(self.zoom, self.zoom));
             p.rect_stroke(cell, 0.0, (1.0, theme::FOCUS), egui::StrokeKind::Inside);
         }
-        if resp.is_pointer_button_down_on() && !self.picker.open {
+        // 좌클릭 = 주 색, 우클릭 = 보조 색 (가운데 버튼은 옮기기 전용)
+        let (left, right) = ui.input(|i| (i.pointer.button_down(egui::PointerButton::Primary), i.pointer.button_down(egui::PointerButton::Secondary)));
+        if resp.is_pointer_button_down_on() && (left || right) && !self.panning && !self.picker.open {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let (px, py) = (((pos.x - rect.min.x) / self.zoom) as i64, ((pos.y - rect.min.y) / self.zoom) as i64);
                 if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
                     if !self.stroke {
-                        self.begin_stroke(px as u32, py as u32);
+                        self.begin_stroke(px as u32, py as u32, right && !left);
                     } else {
                         self.continue_stroke(px as u32, py as u32);
                     }
@@ -682,6 +748,20 @@ pub fn flood(img: &mut RgbaImage, x: u32, y: u32, new: Rgba<u8>, region: (u32, u
     }
 }
 
+/// 색 바꾸기 아이콘: 왼쪽 아래와 오른쪽 위를 잇는 꺾인 양쪽 화살표
+fn paint_swap_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let r = r.shrink(2.0);
+    let stroke = (2.0, c);
+    let (a, corner, b) = (pos2(r.min.x + 1.0, r.max.y), pos2(r.min.x + 1.0, r.min.y + 1.0), pos2(r.max.x, r.min.y + 1.0));
+    p.line_segment([a, corner], stroke);
+    p.line_segment([corner, b], stroke);
+    // 아래쪽 화살촉과 오른쪽 화살촉
+    p.line_segment([a, a + vec2(-3.0, -3.0)], stroke);
+    p.line_segment([a, a + vec2(3.0, -3.0)], stroke);
+    p.line_segment([b, b + vec2(-3.0, -3.0)], stroke);
+    p.line_segment([b, b + vec2(-3.0, 3.0)], stroke);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,17 +781,32 @@ mod tests {
         ed.dirty = false;
         // 빈 픽셀을 지우개로 눌러도 바뀐 것이 없으므로 기록하지 않는다
         ed.tool = 1;
-        ed.begin_stroke(0, 0);
+        ed.begin_stroke(0, 0, false);
         ed.end_stroke();
         assert!(!ed.can_undo());
         assert!(!ed.dirty);
         // 연필로 칠하면 한 번 기록한다
         ed.tool = 0;
-        ed.begin_stroke(0, 0);
+        ed.begin_stroke(0, 0, false);
         ed.continue_stroke(1, 0);
         ed.end_stroke();
         assert_eq!(ed.undo.len(), 1);
         assert!(ed.dirty);
+    }
+
+    #[test]
+    fn right_click_paints_secondary_and_skin_keeps_frames_hidden() {
+        let mut ed = PixelEditor::for_skin();
+        ed.color2 = Color32::from_rgb(10, 20, 30);
+        ed.new_blank("skin.png", 64);
+        assert!(ed.hide_frames);
+        ed.begin_stroke(0, 0, true);
+        ed.end_stroke();
+        ed.begin_stroke(1, 0, false);
+        ed.end_stroke();
+        let img = ed.image().unwrap();
+        assert_eq!(img.get_pixel(0, 0).0, [10, 20, 30, 255]);
+        assert_eq!(img.get_pixel(1, 0).0, [0x3c, 0x85, 0x27, 255]);
     }
 
     #[test]
