@@ -170,6 +170,12 @@ impl Vanilla {
         Some(buf)
     }
 
+    /// prefix 로 시작하는 파일이 하나라도 있는지 (names 는 정렬되어 있다)
+    pub fn has_prefix(&self, prefix: &str) -> bool {
+        let i = self.names.partition_point(|n| n.as_str() < prefix);
+        self.names.get(i).is_some_and(|n| n.starts_with(prefix))
+    }
+
     pub fn list(&self, prefix: &str, suffix: &str) -> Vec<String> {
         self.names.iter().filter(|n| n.starts_with(prefix) && n.ends_with(suffix)).cloned().collect()
     }

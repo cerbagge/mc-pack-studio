@@ -9,6 +9,8 @@ use crate::nbt::NbtView;
 use crate::pack::{self, CEM_ENTITIES, Pack, Vanilla, read_json};
 use crate::pixel::PixelEditor;
 use crate::preview3d::{self, Model, Textures};
+use crate::settings::{BgStyle, HighlightStyle, Settings};
+use crate::skin;
 use crate::theme::{self, Kind};
 use crate::versions::{self, McVersion, VERSIONS};
 use eframe::egui::{self, Margin, Rect, RichText, Sense, Ui, pos2, vec2};
@@ -25,9 +27,10 @@ enum Cat {
     Mob,
     Give,
     Nbt,
+    Skin,
 }
 
-const CATS: [(Cat, &str); 7] = [
+const CATS: [(Cat, &str); 8] = [
     (Cat::Items, "아이템 목록"),
     (Cat::Pack, "팩 정보"),
     (Cat::Model, "3D 모델"),
@@ -35,6 +38,7 @@ const CATS: [(Cat, &str); 7] = [
     (Cat::Mob, "몹 애니메이션"),
     (Cat::Give, "아이템 꾸미기"),
     (Cat::Nbt, "NBT 편집"),
+    (Cat::Skin, "스킨 만들기"),
 ];
 
 const GROUPS: [&str; 4] = ["블록", "아이템", "엔티티", "효과"];
@@ -44,6 +48,8 @@ pub struct App {
     home: bool,
     /// 최근에 연 팩 폴더 (최신순)
     recent: Vec<PathBuf>,
+    /// 최근 작업 목록에 보여 줄 (마인크래프트 버전, 마지막 수정일)
+    recent_info: HashMap<PathBuf, (String, String)>,
     /// 공식 정식 버전 목록 (id, 버전 정보 url)
     releases: Vec<(String, String)>,
     releases_rx: Option<std::sync::mpsc::Receiver<Result<Vec<(String, String)>, String>>>,
@@ -57,6 +63,15 @@ pub struct App {
     jars: Vec<(String, PathBuf)>,
     vanilla: Option<Vanilla>,
     status: Option<(String, bool)>,
+    /// 도움말 메뉴에서 연 창
+    help: Option<Help>,
+    /// 새 리소스팩 창 (이름, 설명, 만들 위치)
+    new_pack: Option<NewPack>,
+    /// 앱 설정과 설정 창
+    settings: Settings,
+    settings_open: bool,
+    /// 진단 로그: 마지막으로 기록한 상태
+    diag_last: String,
     tex: Textures,
     // 아이템 목록
     group: usize,
@@ -64,6 +79,10 @@ pub struct App {
     lists: [Vec<String>; 4],
     selected: Option<(usize, String)>,
     icons: HashMap<String, Model>,
+    /// 한 번 그려 둔 아이콘 그림 ("묶음/이름@픽셀" → 텍스처). 매 프레임 면 수백 개를 GPU 로 보내지 않기 위한 캐시
+    icon_tex: HashMap<String, Option<egui::TextureHandle>>,
+    /// 아이콘을 그릴 때 쓰는 원본 텍스처 이미지
+    decoded: HashMap<String, Option<std::sync::Arc<image::RgbaImage>>>,
     /// 한국어 이름표 (ko_kr.json)
     ko: HashMap<String, String>,
     /// 열린 팩이 덮어쓴 한국어 이름 (팩의 lang/ko_kr.json)
@@ -87,6 +106,11 @@ pub struct App {
     open_cards: HashMap<&'static str, bool>,
     // 픽셀 편집
     pixel: PixelEditor,
+    /// 스킨 만들기 탭의 편집기와 3D 미리보기 상태
+    skin: PixelEditor,
+    skin_slim: bool,
+    skin_yaw: f32,
+    skin_pitch: f32,
     pixel_path: String,
     // 몹 애니메이션
     mob: String,
@@ -126,6 +150,8 @@ impl App {
             lists: Default::default(),
             selected: None,
             icons: HashMap::new(),
+            icon_tex: HashMap::new(),
+            decoded: HashMap::new(),
             ko: HashMap::new(),
             pack_lang: HashMap::new(),
             sel_key: String::new(),
@@ -144,6 +170,10 @@ impl App {
             last_hint: String::new(),
             open_cards: HashMap::new(),
             pixel: PixelEditor::default(),
+            skin: PixelEditor::for_skin(),
+            skin_slim: false,
+            skin_yaw: 0.6,
+            skin_pitch: 0.25,
             pixel_path: String::new(),
             mob: "pig".into(),
             jem: None,
@@ -161,7 +191,13 @@ impl App {
             cmd_text: String::new(),
             nbt: NbtView::default(),
             home: true,
+            help: None,
+            new_pack: None,
+            settings: Settings::load(),
+            settings_open: std::env::var("MCPS_SETTINGS").is_ok(),
+            diag_last: String::new(),
             recent: load_recent(),
+            recent_info: HashMap::new(),
             releases: download::local_releases(),
             releases_rx: None,
             dl: Default::default(),
@@ -184,6 +220,19 @@ impl App {
             } else if let Some((_, url)) = app.releases.iter().find(|(i, _)| *i == id).cloned() {
                 download::start(id, url, app.dl.clone());
             }
+        }
+        // 화면 점검용: MCPS_EDIT=그룹/ID 는 그 항목의 텍스처 편집, MCPS_SKIN=steve|alex 는 스킨 탭
+        if let Some((g, n)) = std::env::var("MCPS_EDIT").ok().and_then(|v| v.split_once('/').and_then(|(g, n)| Some((g.parse::<usize>().ok()?, n.to_string())))) {
+            app.edit_texture_of(g, &n);
+        }
+        if let Ok(k) = std::env::var("MCPS_SKIN") {
+            app.new_skin(k == "alex");
+            app.cat = Cat::Skin;
+            app.home = false;
+        }
+        // 화면 점검용: MCPS_NEWPACK=1 이면 새 리소스팩 창을 연 채로 시작
+        if std::env::var("MCPS_NEWPACK").is_ok() {
+            app.open_new_pack();
         }
         // 화면 점검용: MCPS_START_TAB=0..6 이면 그 카테고리로 시작
         if let Some(i) = std::env::var("MCPS_START_TAB").ok().and_then(|v| v.parse::<usize>().ok()) {
@@ -248,6 +297,8 @@ impl App {
         self.ko = pack::korean_names(path).map(|(map, _)| map).unwrap_or_default();
         self.tex.clear();
         self.icons.clear();
+        self.icon_tex.clear();
+        self.decoded.clear();
         self.rebuild_lists();
     }
 
@@ -266,9 +317,17 @@ impl App {
     fn rebuild_lists(&mut self) {
         self.lists = Default::default();
         let Some(v) = &self.vanilla else { return };
-        let ver = self.ver();
         let mut blocks = v.stems("assets/minecraft/blockstates/");
-        let mut items = if ver.item_definitions() { v.stems("assets/minecraft/items/") } else { v.stems("assets/minecraft/models/item/") };
+        // 팩 버전이 아니라 jar 에 실제로 있는 폴더로 정한다 (1.20 팩을 26.x jar 로 볼 때도 맞게)
+        let mut items = if v.has_prefix("assets/minecraft/items/") {
+            v.stems("assets/minecraft/items/")
+        } else {
+            // 옛 버전은 models/item 폴더에 실제 아이템이 아닌 틀 모델(generated, handheld, template_*)도 들어 있다
+            v.stems("assets/minecraft/models/item/")
+                .into_iter()
+                .filter(|n| !n.starts_with("template_") && !matches!(n.as_str(), "generated" | "handheld" | "handheld_rod" | "handheld_mace" | "amethyst_bud"))
+                .collect()
+        };
         let strip = |prefix: &str| -> Vec<String> {
             v.list(prefix, ".png").iter().map(|p| p[prefix.len()..p.len() - 4].to_string()).collect()
         };
@@ -282,6 +341,11 @@ impl App {
         self.lists = [blocks, items, entities, effects];
     }
 
+    /// 지금 읽는 jar 에 아이템 정의(items/*.json, 1.21.4+) 폴더가 있는지
+    fn jar_items(&self) -> bool {
+        self.vanilla.as_ref().is_some_and(|v| v.has_prefix("assets/minecraft/items/"))
+    }
+
     fn pack_ref(&self) -> Option<&Pack> {
         self.pack.as_ref()
     }
@@ -289,14 +353,35 @@ impl App {
     /// 아이템/블록의 모델 JSON (팩 → jar)
     fn item_model_json(&self, group: usize, name: &str) -> Option<Value> {
         let (p, v) = (self.pack_ref(), self.vanilla.as_ref());
-        let ver = self.ver();
-        if group == 1 && ver.item_definitions() {
-            let def = read_json(p, v, &format!("assets/minecraft/items/{name}.json"))?;
-            let id = first_model_ref(&def["model"])?;
-            return read_json(p, v, &preview3d::model_path(&id));
+        if group == 1 && self.jar_items() {
+            let m = read_json(p, v, &format!("assets/minecraft/items/{name}.json"))
+                .and_then(|def| first_model_ref(&def["model"]))
+                .and_then(|id| read_json(p, v, &preview3d::model_path(&id)));
+            if m.is_some() {
+                return m;
+            }
         }
-        read_json(p, v, &format!("assets/minecraft/models/item/{name}.json"))
-            .or_else(|| read_json(p, v, &format!("assets/minecraft/models/block/{name}.json")))
+        let found = read_json(p, v, &format!("assets/minecraft/models/item/{name}.json")).or_else(|| read_json(p, v, &format!("assets/minecraft/models/block/{name}.json")));
+        if found.is_some() {
+            return found;
+        }
+        self.block_fallback_json(name)
+    }
+
+    /// 블록 목록: 다락문·문·울타리처럼 모델이 여러 개로 나뉘었거나, 같은 이름의 모델이 텍스처 없는 틀(template)인 블록은
+    /// 아이템 정의 → 블록 상태 파일의 첫 모델 순으로 찾는다
+    fn block_fallback_json(&self, name: &str) -> Option<Value> {
+        let (p, v) = (self.pack_ref(), self.vanilla.as_ref());
+        if self.jar_items() {
+            if let Some(m) = read_json(p, v, &format!("assets/minecraft/items/{name}.json")).and_then(|d| first_model_ref(&d["model"])).and_then(|id| read_json(p, v, &preview3d::model_path(&id))) {
+                return Some(m);
+            }
+        }
+        let state = read_json(p, v, &format!("assets/minecraft/blockstates/{name}.json"))?;
+        let id = blockstate_first_model(&state)?;
+        // 1.12 이하는 "block/" 없이 모델 이름만 적는다
+        let id = if id.contains('/') { id } else { format!("block/{id}") };
+        read_json(p, v, &preview3d::model_path(&id))
     }
 
     fn icon_model(&mut self, group: usize, name: &str) -> Model {
@@ -308,7 +393,12 @@ impl App {
             0 | 1 => {
                 let (p, v) = (self.pack.as_ref(), self.vanilla.as_ref());
                 let load = |path: &str| read_json(p, v, path);
-                self.item_model_json(group, name).map(|j| preview3d::build(&j, &load)).unwrap_or_default()
+                let m = self.item_model_json(group, name).map(|j| preview3d::build(&j, &load)).unwrap_or_default();
+                if group == 0 && m.faces.is_empty() && m.flat.is_none() {
+                    self.block_fallback_json(name).map(|j| preview3d::build(&j, &load)).unwrap_or(m)
+                } else {
+                    m
+                }
             }
             2 => self.entity_icon(name).unwrap_or_else(|| Model { flat: Some(entity_texture(name)), ..Default::default() }),
             _ => Model { flat: Some(format!("assets/minecraft/textures/mob_effect/{name}.png")), ..Default::default() },
@@ -427,6 +517,21 @@ fn two_line_label(p: &egui::Painter, text: &str, max_w: f32, color: egui::Color3
 }
 
 /// items/*.json 정의 안에서 첫 번째 모델 참조를 찾는다
+/// 블록 상태 파일의 첫 모델 이름 (variants 의 첫 항목, 없으면 multipart 의 첫 apply)
+fn blockstate_first_model(state: &Value) -> Option<String> {
+    let pick = |a: &Value| -> Option<String> {
+        let a = match a.as_array() {
+            Some(list) => list.first()?,
+            None => a,
+        };
+        a["model"].as_str().map(String::from)
+    };
+    if let Some(vars) = state["variants"].as_object() {
+        return vars.values().find_map(pick);
+    }
+    state["multipart"].as_array()?.iter().find_map(|part| pick(&part["apply"]))
+}
+
 fn first_model_ref(v: &Value) -> Option<String> {
     match v {
         Value::Object(m) => {
@@ -457,8 +562,22 @@ fn first_model_ref(v: &Value) -> Option<String> {
 }
 
 impl eframe::App for App {
+    /// 프레임을 새로 만들 때 칠하는 바탕색. 기본값(거의 검정)이면 그리기 표면을 다시 만드는 순간 검게 깜빡여 보인다.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        theme::SURFACE_0.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.poll_downloads(ui.ctx());
+        self.diag_log(ui.ctx());
+        self.handle_dropped_files(ui.ctx());
+        self.menu_bar(ui);
+        self.help_window(ui.ctx());
+        self.new_pack_window(ui.ctx());
+        self.settings_window(ui.ctx());
+        // 캔버스 표시 설정은 두 편집기에 같이 쓴다
+        self.pixel.style = self.settings.canvas.clone();
+        self.skin.style = self.settings.canvas.clone();
         // 상태 줄
         egui::Panel::bottom("status")
             .exact_size(26.0)
@@ -536,8 +655,540 @@ impl eframe::App for App {
                 Cat::Mob => self.ui_mob(ui),
                 Cat::Give => self.ui_give(ui),
                 Cat::Nbt => self.ui_nbt(ui),
+                Cat::Skin => self.ui_skin(ui),
                 }
             });
+    }
+}
+
+/// 새 리소스팩 창의 입력값
+struct NewPack {
+    name: String,
+    desc: String,
+    /// 이 폴더 아래에 이름으로 된 폴더를 만든다
+    parent: PathBuf,
+}
+
+/// parent 아래에서 비어 있는(또는 없는) 폴더 이름을 고른다: name, name (2), name (3) …
+fn free_folder(parent: &std::path::Path, name: &str) -> PathBuf {
+    let used = |p: &PathBuf| p.read_dir().map(|mut d| d.next().is_some()).unwrap_or(p.exists());
+    let first = parent.join(name);
+    if !used(&first) {
+        return first;
+    }
+    (2..).map(|n| parent.join(format!("{name} ({n})"))).find(|p| !used(p)).unwrap()
+}
+
+/// Windows 폴더 이름에 쓸 수 없는 글자를 뺀다
+fn sanitize_folder_name(name: &str) -> String {
+    let cleaned: String = name.chars().filter(|c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !c.is_control()).collect();
+    cleaned.trim().trim_end_matches('.').trim().to_string()
+}
+
+/// 도움말 메뉴의 창
+#[derive(Clone, Copy, PartialEq)]
+enum Help {
+    Guide,
+    Keys,
+    About,
+}
+
+// ───────────────────────── 메뉴 막대 ─────────────────────────
+impl App {
+    fn menu_bar(&mut self, ui: &mut Ui) {
+        egui::Panel::top("menu")
+            .exact_size(32.0)
+            .frame(egui::Frame::new().fill(theme::SURFACE_1).inner_margin(Margin { left: 12, right: 12, top: 2, bottom: 2 }))
+            .show(ui, |ui| {
+                // 전역 블록 높이(42)가 아닌 메뉴 막대 높이에 맞춰 글자를 가운데에 둔다
+                ui.spacing_mut().interact_size.y = 28.0;
+                egui::MenuBar::new().ui(ui, |ui| {
+                    ui.spacing_mut().interact_size.y = 28.0;
+                    ui.menu_button("파일", |ui| self.menu_file(ui));
+                    ui.menu_button("편집", |ui| self.menu_edit(ui));
+                    ui.menu_button("보기", |ui| self.menu_view(ui));
+                    ui.menu_button("도구", |ui| self.menu_tools(ui));
+                    ui.menu_button("도움말", |ui| self.menu_help(ui));
+                });
+            });
+    }
+
+    fn menu_style(ui: &mut Ui) {
+        ui.spacing_mut().interact_size.y = 28.0;
+        ui.set_min_width(240.0);
+    }
+
+    fn menu_file(&mut self, ui: &mut Ui) {
+        Self::menu_style(ui);
+        if ui.button("새 리소스팩 만들기…").clicked() {
+            self.open_new_pack();
+        }
+        if ui.button("리소스팩 열기…").clicked() {
+            if let Some(dir) = rfd::FileDialog::new().set_title("pack.mcmeta 가 있는 폴더 선택").pick_folder() {
+                if self.open_pack_at(&dir) {
+                    self.cat = Cat::Items;
+                    self.home = false;
+                }
+            }
+        }
+        if ui.button("파일 열어서 작업하기…").clicked() {
+            let f = rfd::FileDialog::new().add_filter("작업 파일", &["png", "bbmodel", "json", "jem", "dat", "nbt", "dat_old", "mcmeta"]).pick_file();
+            if let Some(f) = f {
+                if self.open_work_file(ui.ctx(), &f) {
+                    self.home = false;
+                }
+            }
+        }
+        ui.add_enabled_ui(!self.recent.is_empty(), |ui| {
+            ui.menu_button("최근 작업", |ui| {
+                Self::menu_style(ui);
+                for dir in self.recent.clone() {
+                    let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    if ui.button(name).on_hover_text(dir.display().to_string()).clicked() && self.open_pack_at(&dir) {
+                        self.cat = Cat::Items;
+                        self.home = false;
+                    }
+                }
+            });
+        });
+        ui.separator();
+        let has_pack = self.pack.is_some();
+        if ui.add_enabled(has_pack, egui::Button::new("zip 으로 내보내기…")).clicked() {
+            self.export_zip_dialog();
+        }
+        if ui.add_enabled(has_pack, egui::Button::new("팩 폴더 열기")).clicked() {
+            if let Some(p) = &self.pack {
+                open_in_explorer(&p.root);
+            }
+        }
+        ui.separator();
+        if ui.button("처음 화면").clicked() {
+            self.home = true;
+        }
+        if ui.button("끝내기").clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn menu_edit(&mut self, ui: &mut Ui) {
+        Self::menu_style(ui);
+        let pixel = self.cat == Cat::Pixel && !self.home;
+        if ui.add_enabled(pixel && self.pixel.can_undo(), egui::Button::new("되돌리기").shortcut_text("Ctrl+Z")).clicked() {
+            self.pixel.undo();
+        }
+        if ui.add_enabled(pixel && self.pixel.can_redo(), egui::Button::new("다시 실행").shortcut_text("Ctrl+Y")).clicked() {
+            self.pixel.redo();
+        }
+    }
+
+    fn menu_view(&mut self, ui: &mut Ui) {
+        Self::menu_style(ui);
+        if ui.selectable_label(self.home, "처음 화면").clicked() {
+            self.home = true;
+        }
+        ui.separator();
+        for (cat, label) in CATS {
+            if ui.selectable_label(!self.home && self.cat == cat, label).clicked() {
+                self.cat = cat;
+                self.home = false;
+            }
+        }
+    }
+
+    fn menu_tools(&mut self, ui: &mut Ui) {
+        Self::menu_style(ui);
+        if ui.button("설정…").clicked() {
+            self.settings_open = true;
+        }
+        ui.separator();
+        let packs = pack::minecraft_dir().map(|m| m.join("resourcepacks"));
+        if ui.add_enabled(packs.as_ref().is_some_and(|p| p.is_dir()), egui::Button::new("마인크래프트 리소스팩 폴더 열기")).clicked() {
+            if let Some(p) = &packs {
+                open_in_explorer(p);
+            }
+        }
+        let cache = download::cache_dir();
+        if ui.add_enabled(cache.as_ref().is_some_and(|p| p.is_dir()), egui::Button::new("내려받은 게임 버전 폴더 열기")).clicked() {
+            if let Some(p) = &cache {
+                open_in_explorer(p);
+            }
+        }
+        if ui.button("게임 버전 목록 새로 고침").clicked() {
+            self.jars = pack::installed_jars();
+            self.ok(format!("설치된 게임 버전 {}개를 찾았습니다.", self.jars.len()));
+        }
+    }
+
+    fn menu_help(&mut self, ui: &mut Ui) {
+        Self::menu_style(ui);
+        if ui.button("사용 안내").clicked() {
+            self.help = Some(Help::Guide);
+        }
+        if ui.button("단축키").clicked() {
+            self.help = Some(Help::Keys);
+        }
+        ui.separator();
+        if ui.button("마크 팩 스튜디오 정보").clicked() {
+            self.help = Some(Help::About);
+        }
+    }
+
+    fn help_window(&mut self, ctx: &egui::Context) {
+        let Some(page) = self.help else { return };
+        let title = match page {
+            Help::Guide => "사용 안내",
+            Help::Keys => "단축키",
+            Help::About => "마크 팩 스튜디오 정보",
+        };
+        let mut open = true;
+        egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            match page {
+                Help::Guide => {
+                    for (head, body) in [
+                        ("1. 시작", "처음 화면에서 게임 버전을 고르고, 새 리소스팩을 만들거나 기존 팩을 엽니다."),
+                        ("2. 아이템 목록", "아이템을 고르면 오른쪽에서 이름·설명을 바꾸고 텍스처 편집, 3D 모델 적용으로 넘어갈 수 있습니다."),
+                        ("3. 3D 모델", "블록벤치(.bbmodel)나 Java 모델(.json)을 아이템·블록에 씌웁니다."),
+                        ("4. 픽셀 편집", "텍스처를 직접 고치고, 프레임을 추가해 텍스처 애니메이션을 만듭니다."),
+                        ("5. 몹 애니메이션", "OptiFine CEM(.jem)으로 몹 모델에 움직임을 넣습니다. 게임에 OptiFine 이나 EMF 가 있어야 보입니다."),
+                        ("6. 아이템 꾸미기", "이름·설명(색·효과 서식)·인챈트 광택 등을 넣은 /give 명령어를 만듭니다."),
+                        ("7. NBT 편집", "월드의 level.dat 같은 저장된 태그를 보고 고칩니다. 저장할 때 원본을 자동으로 백업합니다."),
+                        ("8. 게임에 적용", "팩 정보에서 zip 으로 내보낸 뒤 .minecraft/resourcepacks 폴더에 넣고 게임의 리소스팩 설정에서 켭니다."),
+                    ] {
+                        ui.label(RichText::new(head).font(theme::font_label()));
+                        ui.label(body);
+                    }
+                }
+                Help::Keys => {
+                    egui::Grid::new("keys").num_columns(2).spacing(vec2(24.0, 10.0)).show(ui, |ui| {
+                        for (k, d) in [("Ctrl + Z", "되돌리기 (픽셀 편집)"), ("Ctrl + Y", "다시 실행 (픽셀 편집)"), ("마우스 휠", "확대·축소 (픽셀 편집)"), ("Esc", "색 선택 창 닫기")] {
+                            ui.label(RichText::new(k).font(theme::font_code()));
+                            ui.label(d);
+                            ui.end_row();
+                        }
+                    });
+                }
+                Help::About => {
+                    ui.label(RichText::new(format!("마크 팩 스튜디오 v{}", env!("CARGO_PKG_VERSION"))).font(theme::font_label()));
+                    ui.label("마인크래프트 자바 에디션 리소스팩 편집 도구입니다.");
+                    ui.label("게임 텍스처와 모델은 PC 에 설치된(또는 Mojang 공식 서버에서 받은) 클라이언트 jar 에서 읽으며, 앱에 포함하지 않습니다.");
+                    ui.label(RichText::new("Minecraft 는 Mojang Studios 의 상표이며, 이 앱은 Mojang 의 공식 제품이 아닙니다.").color(theme::INK_MUTED));
+                }
+            }
+        });
+        if !open {
+            self.help = None;
+        }
+    }
+
+    /// 설정 창. 바꾸면 바로 적용하고 settings.json 에 저장한다.
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let before = self.settings.clone();
+        let mut open = true;
+        let mut reset_all = false;
+        egui::Window::new("설정").open(&mut open).collapsible(false).resizable(false).default_width(560.0).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            let c = &mut self.settings.canvas;
+            theme::section(ui, "픽셀 편집 캔버스 · 배경");
+            theme::setting_row(ui, "표시 방식", |ui| {
+                let mut i = usize::from(c.bg_style == BgStyle::Solid);
+                if theme::segmented(ui, &mut i, &["체크무늬", "단색"]) {
+                    c.bg_style = if i == 0 { BgStyle::Checker } else { BgStyle::Solid };
+                }
+            });
+            theme::setting_row(ui, "색", |ui| {
+                if c.bg_style == BgStyle::Checker {
+                    ui.color_edit_button_srgb(&mut c.bg_b);
+                }
+                ui.color_edit_button_srgb(&mut c.bg_a);
+            });
+            ui.add_enabled_ui(c.bg_style == BgStyle::Checker || c.hl_style == HighlightStyle::Checker, |ui| {
+                theme::setting_row(ui, "체크 한 칸 (텍스처 픽셀)", |ui| {
+                    let sizes = [1u32, 2, 4, 8];
+                    let mut i = sizes.iter().position(|s| *s == c.bg_cell).unwrap_or(0);
+                    if theme::segmented(ui, &mut i, &["1", "2", "4", "8"]) {
+                        c.bg_cell = sizes[i];
+                    }
+                });
+            });
+            theme::setting_row(ui, "배경 설정 초기화", |ui| {
+                if theme::mini_button(ui, "초기화", false).clicked() {
+                    let d = crate::settings::CanvasStyle::default();
+                    (c.bg_style, c.bg_a, c.bg_b, c.bg_cell) = (d.bg_style, d.bg_a, d.bg_b, d.bg_cell);
+                }
+            });
+            ui.add_space(theme::SPACE_5);
+            theme::section(ui, "픽셀 편집 캔버스 · 모델이 쓰는 영역 강조");
+            theme::setting_row(ui, "강조 표시", |ui| {
+                theme::checkbox(ui, &mut c.hl_on);
+            });
+            ui.add_enabled_ui(c.hl_on, |ui| {
+                theme::setting_row(ui, "표시 방식", |ui| {
+                    let mut i = match c.hl_style {
+                        HighlightStyle::Checker => 0,
+                        HighlightStyle::Solid => 1,
+                        HighlightStyle::Outline => 2,
+                    };
+                    if theme::segmented(ui, &mut i, &["체크무늬", "단색", "테두리"]) {
+                        c.hl_style = [HighlightStyle::Checker, HighlightStyle::Solid, HighlightStyle::Outline][i];
+                    }
+                });
+                theme::setting_row(ui, "색", |ui| {
+                    if c.hl_style == HighlightStyle::Checker {
+                        ui.color_edit_button_srgb(&mut c.hl_b);
+                    }
+                    ui.color_edit_button_srgb(&mut c.hl_a);
+                });
+            });
+            theme::setting_row(ui, "강조 설정 초기화", |ui| {
+                if theme::mini_button(ui, "초기화", false).clicked() {
+                    let d = crate::settings::CanvasStyle::default();
+                    (c.hl_on, c.hl_style, c.hl_a, c.hl_b) = (d.hl_on, d.hl_style, d.hl_a, d.hl_b);
+                }
+            });
+            ui.add_space(theme::SPACE_5);
+            ui.separator();
+            theme::setting_row(ui, "모든 설정을 처음 상태로", |ui| {
+                if theme::mini_button(ui, "전체 초기화", false).clicked() {
+                    reset_all = true;
+                }
+            });
+        });
+        if reset_all {
+            self.settings = Settings::default();
+        }
+        if self.settings != before {
+            self.settings.save();
+        }
+        if !open {
+            self.settings_open = false;
+        }
+    }
+
+    /// 열린 팩을 zip 으로 내보낸다 (저장 위치를 묻는다)
+    fn export_zip_dialog(&mut self) {
+        let Some(pack) = &self.pack else { return };
+        let name = pack.root.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or("pack".into());
+        if let Some(out) = rfd::FileDialog::new().set_file_name(format!("{name}.zip")).add_filter("zip", &["zip"]).save_file() {
+            let r = pack.export_zip(&out).map(|n| format!("파일 {n}개를 {} 로 내보냈습니다.", out.display()));
+            self.report(r);
+        }
+    }
+}
+
+impl App {
+    /// 깜빡임 진단: 창 크기·배율·포커스·jar·팩·상태 메시지가 바뀔 때마다
+    /// %LOCALAPPDATA%\mc-pack-studio\debug.log 에 시각과 함께 한 줄씩 남긴다
+    fn diag_log(&mut self, ctx: &egui::Context) {
+        let r = ctx.content_rect();
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+        let jar = self.vanilla.as_ref().and_then(|v| v.path.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "없음".into());
+        let pack = self.pack.as_ref().and_then(|p| p.root.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "없음".into());
+        let status = self.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let sig = format!("화면 {:.0}x{:.0} 배율 {:.2} 포커스 {focused} 최소화 {minimized} | jar {jar} | 팩 {pack} | 상태 {status}", r.width(), r.height(), ctx.pixels_per_point());
+        if sig == self.diag_last {
+            return;
+        }
+        let Some(dir) = dirs::data_local_dir().map(|d| d.join("mc-pack-studio")) else { return };
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("debug.log");
+        let first = self.diag_last.is_empty();
+        let line = format!("{} {sig}\n", chrono::Local::now().format("%H:%M:%S%.3f"));
+        use std::io::Write;
+        // 실행할 때마다 새로 쓴다
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).write(true).append(!first).truncate(first).open(&path) {
+            let _ = f.write_all(line.as_bytes());
+        }
+        self.diag_last = sig;
+    }
+}
+
+impl App {
+    /// 창에 끌어다 놓은 파일을 연다: 스킨 탭이면 스킨으로, 그 밖에는 확장자에 맞는 편집 화면으로
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if hovering {
+            let screen = ctx.content_rect();
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop-overlay")));
+            p.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(150));
+            p.rect_stroke(screen.shrink(24.0), 0.0, (3.0, theme::ACCENT_TEXT), egui::StrokeKind::Inside);
+            theme::shadow_text(&p, screen.center(), egui::Align2::CENTER_CENTER, "여기에 놓으면 열립니다", egui::FontId::new(28.0, theme::bold()), theme::INK);
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        let Some(path) = dropped.into_iter().next() else { return };
+        let is_png = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
+        if !self.home && self.cat == Cat::Skin && is_png {
+            match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| self.load_skin_png(&b)) {
+                Ok(()) => self.ok(format!("{} 을(를) 스킨으로 열었습니다.", path.display())),
+                Err(e) => self.fail(format!("오류: {e}")),
+            }
+        } else if self.open_work_file(ctx, &path) {
+            self.home = false;
+        }
+    }
+}
+
+/// 탐색기로 폴더를 연다
+fn open_in_explorer(path: &std::path::Path) {
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+}
+
+// ───────────────────────── 스킨 만들기 ─────────────────────────
+impl App {
+    fn ui_skin(&mut self, ui: &mut Ui) {
+        theme::heading(ui, "스킨 만들기");
+        ui.add_space(theme::SPACE_3);
+        ui.horizontal(|ui| {
+            if theme::block_button(ui, "새 스킨 (스티브)", Kind::Normal, None).clicked() {
+                self.new_skin(false);
+            }
+            if theme::block_button(ui, "새 스킨 (알렉스)", Kind::Normal, None).clicked() {
+                self.new_skin(true);
+            }
+            if theme::block_button(ui, "PNG 열기…", Kind::Normal, None).clicked() {
+                if let Some(f) = rfd::FileDialog::new().add_filter("스킨 PNG", &["png"]).pick_file() {
+                    match std::fs::read(&f).map_err(|e| e.to_string()).and_then(|b| self.load_skin_png(&b)) {
+                        Ok(()) => self.ok(format!("{} 을(를) 열었습니다.", f.display())),
+                        Err(e) => self.fail(format!("오류: {e}")),
+                    }
+                }
+            }
+            if self.skin.is_open() {
+                if theme::block_button(ui, "PNG로 저장…", Kind::On, None).clicked() {
+                    self.save_skin_png();
+                }
+                ui.add_space(theme::SPACE_5);
+                let mut model = usize::from(self.skin_slim);
+                if theme::segmented(ui, &mut model, &["클래식 (팔 4px)", "슬림 (팔 3px)"]) {
+                    self.skin_slim = model == 1;
+                }
+                ui.add_space(theme::SPACE_5);
+                ui.add_enabled_ui(self.skin.can_undo(), |ui| {
+                    if theme::mini_button(ui, "↶ 되돌리기", false).clicked() {
+                        self.skin.undo();
+                    }
+                });
+                ui.add_enabled_ui(self.skin.can_redo(), |ui| {
+                    if theme::mini_button(ui, "↷ 다시", false).clicked() {
+                        self.skin.redo();
+                    }
+                });
+                if theme::mini_button(ui, "격자", self.skin.grid).clicked() {
+                    self.skin.grid = !self.skin.grid;
+                }
+            }
+        });
+        ui.add_space(theme::SPACE_5);
+        if !self.skin.is_open() {
+            return;
+        }
+        // 왼쪽: 픽셀 편집기, 오른쪽: 3D 미리보기
+        let area = ui.available_rect_before_wrap();
+        let right_w = 360.0;
+        let left = Rect::from_min_max(area.min, pos2(area.max.x - right_w - theme::SPACE_5, area.max.y));
+        let right = Rect::from_min_max(pos2(area.max.x - right_w, area.min.y), area.max);
+        let model = mobs::build(mobs::Kind::Player { slim: self.skin_slim }, &mobs::Tex { path: "skin".into(), w: 64.0, h: 64.0 }, None);
+        self.skin.used = preview3d::uv_mask(&model, "skin", 64, 64);
+        let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(left));
+        self.skin.ui(&mut lui);
+        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(right));
+        self.skin_preview(&mut rui, right_w - 12.0);
+        ui.allocate_rect(area, Sense::hover());
+    }
+
+    fn skin_preview(&mut self, ui: &mut Ui, width: f32) {
+        let Some((w, h)) = self.skin.image().map(|i| (i.width(), i.height())) else { return };
+        let id = self.skin.texture_id();
+        let slim = self.skin_slim;
+        theme::panel(ui, width, |ui| {
+            theme::section(ui, "3D 미리보기");
+            let pw = ui.available_width();
+            let (r, resp) = ui.allocate_exact_size(vec2(pw, pw * 1.25), Sense::drag());
+            ui.painter().rect_filled(r, 0.0, theme::SURFACE_0);
+            if resp.dragged() {
+                let d = resp.drag_delta();
+                self.skin_yaw += d.x * 0.01;
+                self.skin_pitch = (self.skin_pitch + d.y * 0.01).clamp(-1.2, 1.2);
+            }
+            let model = mobs::build(mobs::Kind::Player { slim }, &mobs::Tex { path: "skin".into(), w: w as f32, h: h as f32 }, None);
+            let mut get = |p: &str| if p == "skin" { id.map(|i| (i, [w as usize, h as usize])) } else { None };
+            preview3d::paint(&ui.painter_at(r), r.shrink(12.0), &model, self.skin_yaw, self.skin_pitch, &mut get);
+            ui.add_space(theme::SPACE_3);
+            theme::muted(ui, "끌어서 돌려 보기");
+            ui.add_space(theme::SPACE_5);
+            ui.add_enabled_ui(self.pack.is_some(), |ui| {
+                if theme::block_button(ui, "팩 기본 스킨으로 넣기", Kind::Normal, Some(pw - 4.0)).on_disabled_hover_text("팩을 먼저 열거나 만들어야 넣을 수 있습니다").clicked() {
+                    let rel = self.default_skin_path(slim);
+                    let r = match (self.skin.png_bytes(), &self.pack) {
+                        (Some(b), Some(p)) => p.write(&rel, &b).map(|_| format!("{rel} 에 스킨을 넣었습니다. 게임의 기본 {} 스킨이 이 그림으로 바뀝니다.", if slim { "알렉스" } else { "스티브" })),
+                        _ => Err("저장할 스킨이 없습니다".into()),
+                    };
+                    if r.is_ok() {
+                        self.tex.invalidate(&rel);
+                        self.icons.clear();
+                        self.icon_tex.clear();
+                        self.decoded.clear();
+                    }
+                    self.report(r);
+                }
+            });
+        });
+    }
+
+    /// 지금 jar 의 기본 스킨 경로 (1.19.3+ 는 entity/player/wide|slim/, 그 이전은 entity/)
+    fn default_skin_path(&self, slim: bool) -> String {
+        let new_layout = self.vanilla.as_ref().is_some_and(|v| v.has_prefix("assets/minecraft/textures/entity/player/"));
+        let name = if slim { "alex" } else { "steve" };
+        if new_layout {
+            format!("assets/minecraft/textures/entity/player/{}/{name}.png", if slim { "slim" } else { "wide" })
+        } else {
+            format!("assets/minecraft/textures/entity/{name}.png")
+        }
+    }
+
+    /// 기본 스킨(스티브·알렉스)에서 새 스킨을 시작한다
+    fn new_skin(&mut self, slim: bool) {
+        let rel = self.default_skin_path(slim);
+        match pack::read_asset(None, self.vanilla.as_ref(), &rel) {
+            Some(b) => match self.load_skin_png(&b) {
+                Ok(()) => {
+                    self.skin_slim = slim;
+                    self.skin.dirty = false;
+                    self.ok(format!("기본 {} 스킨에서 시작합니다.", if slim { "알렉스" } else { "스티브" }));
+                }
+                Err(e) => self.fail(format!("오류: {e}")),
+            },
+            None => self.fail(format!("오류: jar 에서 {rel} 을(를) 찾지 못했습니다.")),
+        }
+    }
+
+    /// PNG 를 스킨 편집기로 연다. 64×32 옛 스킨은 64×64 로 바꾼다.
+    fn load_skin_png(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let img = image::load_from_memory(bytes).map_err(|e| format!("PNG 읽기 실패: {e}"))?.to_rgba8();
+        if !skin::valid_size(img.width(), img.height()) {
+            return Err(format!("스킨은 64×64 또는 64×32 여야 합니다 (이 그림은 {}×{}).", img.width(), img.height()));
+        }
+        let img = skin::upgrade_legacy(&img);
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        self.skin.load("skin.png", &png, None)
+    }
+
+    fn save_skin_png(&mut self) {
+        let Some(bytes) = self.skin.png_bytes() else { return };
+        let name = if self.skin_slim { "my_skin_slim.png" } else { "my_skin.png" };
+        if let Some(out) = rfd::FileDialog::new().set_file_name(name).add_filter("PNG", &["png"]).save_file() {
+            match std::fs::write(&out, bytes) {
+                Ok(()) => {
+                    self.skin.dirty = false;
+                    self.ok(format!("{} 에 저장했습니다. minecraft.net 의 스킨 변경에서 올릴 때 팔 모양을 {} 으로 고르십시오.", out.display(), if self.skin_slim { "슬림" } else { "클래식" }));
+                }
+                Err(e) => self.fail(format!("오류: 저장 실패 ({e})")),
+            }
+        }
     }
 }
 
@@ -608,10 +1259,7 @@ impl App {
             }
             match pick {
                 Some(0) => {
-                    if self.pick_and_create_pack() {
-                        self.cat = Cat::Pack;
-                        self.home = false;
-                    }
+                    self.open_new_pack();
                 }
                 Some(1) => {
                     if let Some(dir) = rfd::FileDialog::new().set_title("pack.mcmeta 가 있는 폴더 선택").pick_folder() {
@@ -649,6 +1297,10 @@ impl App {
                     let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     theme::shadow_text(p, pos2(r.min.x + 16.0, r.center().y - 9.0), egui::Align2::LEFT_CENTER, &name, theme::font_label(), theme::INK);
                     theme::shadow_text(p, pos2(r.min.x + 16.0, r.center().y + 11.0), egui::Align2::LEFT_CENTER, &dir.display().to_string(), theme::font_small(), theme::INK_MUTED);
+                    let (ver, modified) = self.recent_info.entry(dir.clone()).or_insert_with(|| recent_pack_info(&dir)).clone();
+                    let p = ui.painter();
+                    theme::shadow_text(p, pos2(r.max.x - 16.0, r.center().y - 9.0), egui::Align2::RIGHT_CENTER, &ver, theme::font_label(), theme::CYAN);
+                    theme::shadow_text(p, pos2(r.max.x - 16.0, r.center().y + 11.0), egui::Align2::RIGHT_CENTER, &modified, theme::font_small(), theme::INK_MUTED);
                     if resp.clicked() {
                         open = Some(dir);
                     }
@@ -706,24 +1358,76 @@ impl App {
         }
     }
 
-    /// 폴더를 골라 새 팩을 만든다
-    fn pick_and_create_pack(&mut self) -> bool {
-        let Some(dir) = rfd::FileDialog::new().set_title("새 리소스팩을 만들 빈 폴더 선택").pick_folder() else {
-            return false;
-        };
-        let ver = self.ver();
-        match Pack::create(&dir, &self.pack_desc, &ver, self.fmt()) {
-            Ok(p) => {
-                self.pack = Some(p);
-                self.load_pack_lang();
-                self.remember_pack(&dir);
-                self.ok(format!("{} 에 새 리소스팩을 만들었습니다.", dir.display()));
-                true
+    /// 새 리소스팩 창을 연다
+    fn open_new_pack(&mut self) {
+        let parent = pack::minecraft_dir()
+            .map(|m| m.join("resourcepacks"))
+            .filter(|p| p.is_dir())
+            .or_else(dirs::document_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let desc = if self.pack_desc.trim().is_empty() { "마크 팩 스튜디오로 만든 리소스팩".to_string() } else { self.pack_desc.clone() };
+        self.new_pack = Some(NewPack { name: "내 리소스팩".into(), desc, parent });
+    }
+
+    fn new_pack_window(&mut self, ctx: &egui::Context) {
+        let Some(np) = &mut self.new_pack else { return };
+        let mut open = true;
+        let mut create = false;
+        let mut cancel = false;
+        let folder = sanitize_folder_name(&np.name);
+        // 같은 이름의 폴더에 이미 파일이 있으면 "이름 (2)", "이름 (3)" … 으로 만든다
+        let target = free_folder(&np.parent, &folder);
+        egui::Window::new("새 리소스팩").open(&mut open).collapsible(false).resizable(false).default_width(560.0).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            let w = 520.0;
+            theme::section(ui, "이름");
+            ui.add(egui::TextEdit::singleline(&mut np.name).desired_width(w).min_size(vec2(w, theme::BLOCK_HEIGHT)).align(egui::Align2::LEFT_CENTER));
+            ui.add_space(theme::SPACE_3);
+            theme::section(ui, "설명");
+            ui.add(egui::TextEdit::singleline(&mut np.desc).desired_width(w).min_size(vec2(w, theme::BLOCK_HEIGHT)).align(egui::Align2::LEFT_CENTER));
+            ui.add_space(theme::SPACE_3);
+            theme::section(ui, "저장 위치");
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new(np.parent.display().to_string()).font(theme::font_code())).truncate());
+                if theme::mini_button(ui, "찾아보기…", false).clicked() {
+                    if let Some(d) = rfd::FileDialog::new().set_title("리소스팩 폴더를 만들 위치").set_directory(&np.parent).pick_folder() {
+                        np.parent = d;
+                    }
+                }
+            });
+            ui.add_space(theme::SPACE_3);
+            if folder.is_empty() {
+                ui.label(RichText::new("이름을 입력하십시오.").color(theme::DANGER));
             }
-            Err(e) => {
-                self.fail(format!("오류: {e}"));
-                false
+            ui.add_space(theme::SPACE_3);
+            ui.horizontal(|ui| {
+                if theme::block_button(ui, "취소", Kind::Normal, Some(120.0)).clicked() {
+                    cancel = true;
+                }
+                ui.add_enabled_ui(!folder.is_empty(), |ui| {
+                    if theme::block_button(ui, "만들기", Kind::On, Some(140.0)).clicked() {
+                        create = true;
+                    }
+                });
+            });
+        });
+        if create {
+            let desc = np.desc.clone();
+            let ver = self.ver();
+            match Pack::create(&target, &desc, &ver, self.fmt()) {
+                Ok(p) => {
+                    self.pack = Some(p);
+                    self.pack_desc = desc;
+                    self.load_pack_lang();
+                    self.remember_pack(&target);
+                    self.ok(format!("{} 에 새 리소스팩을 만들었습니다.", target.display()));
+                    self.new_pack = None;
+                    self.cat = Cat::Pack;
+                    self.home = false;
+                }
+                Err(e) => self.fail(format!("오류: {e}")),
             }
+        } else if cancel || !open {
+            self.new_pack = None;
         }
     }
 
@@ -738,6 +1442,8 @@ impl App {
                 }
                 self.tex.clear();
                 self.icons.clear();
+                self.icon_tex.clear();
+                self.decoded.clear();
                 self.remember_pack(dir);
                 self.ok(format!("{} 팩을 열었습니다.", dir.display()));
                 true
@@ -820,6 +1526,7 @@ impl App {
 
     /// 최근 작업 목록 맨 앞에 넣고 저장한다 (최대 8개)
     fn remember_pack(&mut self, dir: &std::path::Path) {
+        self.recent_info.remove(dir);
         self.recent.retain(|d| d != dir);
         self.recent.insert(0, dir.to_path_buf());
         self.recent.truncate(8);
@@ -829,6 +1536,36 @@ impl App {
             let _ = std::fs::write(path, serde_json::to_string_pretty(&list).unwrap_or_default());
         }
     }
+}
+
+/// 최근 작업 한 줄에 보여 줄 (마인크래프트 버전, 마지막 수정일).
+/// 버전은 pack.mcmeta 의 포맷 번호로, 수정일은 팩 폴더에서 가장 최근에 바뀐 파일로 정한다.
+fn recent_pack_info(dir: &std::path::Path) -> (String, String) {
+    let ver = match Pack::open(dir) {
+        Ok((_, _, Some(f))) => format!("Java {}", VERSIONS[versions::index_for_format(f)].label),
+        _ => "버전 알 수 없음".to_string(),
+    };
+    // 큰 팩에서 오래 걸리지 않도록 파일 2만 개까지만 본다
+    let mut newest: Option<std::time::SystemTime> = None;
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0;
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > 20_000 {
+                break;
+            }
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_dir() {
+                stack.push(e.path());
+            } else if let Ok(t) = meta.modified() {
+                newest = Some(newest.map_or(t, |n| n.max(t)));
+            }
+        }
+    }
+    let modified = newest.map(|t| chrono::DateTime::<chrono::Local>::from(t).format("수정 %Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+    (ver, modified)
 }
 
 fn recent_file() -> Option<PathBuf> {
@@ -921,7 +1658,7 @@ impl App {
         let model = self.icon_model(group, name);
         let icon_rect = Rect::from_center_size(pos2(r.center().x, r.min.y + 25.0), vec2(34.0, 34.0));
         let painter = ui.painter().clone();
-        self.paint_icon(ui.ctx(), &painter, icon_rect, &model);
+        self.paint_icon(ui.ctx(), &painter, icon_rect, &format!("{group}/{name}"), &model);
         let short = name.rsplit('/').next().unwrap_or(name);
         let ko = self.ko_name(group, name).map(String::from);
         let color = if sel { theme::ON_ACCENT } else { theme::INK_MUTED };
@@ -936,11 +1673,32 @@ impl App {
         }
     }
 
-    fn paint_icon(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect, model: &Model) {
-        let (p, v) = (self.pack.as_ref(), self.vanilla.as_ref());
-        let tex = &mut self.tex;
-        let mut get = |path: &str| tex.get(ctx, p, v, path);
-        preview3d::paint(painter, rect, model, 0.785, 0.52, &mut get);
+    /// 아이콘을 화면 픽셀 크기의 그림 한 장으로 한 번만 그려 두고, 그 뒤로는 그림만 붙인다
+    fn paint_icon(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect, key: &str, model: &Model) {
+        let ppp = ctx.pixels_per_point();
+        let px = (rect.width().min(rect.height()) * ppp).round().max(1.0) as u32;
+        let cache_key = format!("{key}@{px}");
+        if !self.icon_tex.contains_key(&cache_key) {
+            let (p, v, decoded) = (self.pack.as_ref(), self.vanilla.as_ref(), &mut self.decoded);
+            let mut get = |path: &str| {
+                decoded
+                    .entry(path.to_string())
+                    .or_insert_with(|| pack::read_asset(p, v, path).and_then(|b| image::load_from_memory(&b).ok()).map(|i| std::sync::Arc::new(i.to_rgba8())))
+                    .clone()
+            };
+            let img = preview3d::rasterize(model, px, 0.785, 0.52, &mut get);
+            let handle = img.pixels().any(|p| p.0[3] > 0).then(|| {
+                let ci = egui::ColorImage::from_rgba_unmultiplied([px as usize, px as usize], img.as_raw());
+                ctx.load_texture(&cache_key, ci, egui::TextureOptions::NEAREST)
+            });
+            self.icon_tex.insert(cache_key.clone(), handle);
+        }
+        if let Some(Some(h)) = self.icon_tex.get(&cache_key) {
+            // 화면 픽셀에 딱 맞춰 붙여야 흐려지지 않는다
+            let min = ((rect.center().to_vec2() * ppp) - vec2(px as f32, px as f32) / 2.0).round() / ppp;
+            let r = Rect::from_min_size(min.to_pos2(), vec2(px as f32, px as f32) / ppp);
+            painter.image(h.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
+        }
     }
 
     /// 선택한 아이템의 정보 패널: 이름(팩 언어 파일)·설명(로어 명령어)·편집 버튼
@@ -960,7 +1718,7 @@ impl App {
             let square = Rect::from_center_size(r.center(), vec2(124.0, 124.0));
             ui.painter().rect_filled(square, 0.0, theme::SURFACE_0);
             let painter = ui.painter().clone();
-            self.paint_icon(ui.ctx(), &painter, square.shrink(14.0), &model);
+            self.paint_icon(ui.ctx(), &painter, square.shrink(14.0), &format!("{g}/{name}"), &model);
             ui.add_space(theme::SPACE_3);
             ui.add(egui::Label::new(RichText::new(ko.as_deref().unwrap_or(name)).font(theme::font_display())).wrap());
             ui.add(egui::Label::new(RichText::new(name).font(theme::font_code()).color(theme::INK_MUTED)).wrap());
@@ -1014,13 +1772,7 @@ impl App {
                 self.cat = Cat::Mob;
             }
             if theme::block_button(ui, "텍스처 편집", Kind::Normal, Some(w - 4.0)).clicked() {
-                match self.texture_for(g, name) {
-                    Some(t) => {
-                        self.open_texture(&t);
-                        self.cat = Cat::Pixel;
-                    }
-                    None => self.fail("오류: 이 항목의 텍스처를 찾지 못했습니다."),
-                }
+                self.edit_texture_of(g, name);
             }
             if g <= 1 && theme::block_button(ui, "아이템 꾸미기", Kind::Normal, Some(w - 4.0)).clicked() {
                 self.give.item = name.to_string();
@@ -1029,6 +1781,22 @@ impl App {
                 self.cat = Cat::Give;
             }
         });
+    }
+
+    /// 항목의 텍스처를 픽셀 편집기로 열고, 모델이 쓰는 영역을 표시한다
+    fn edit_texture_of(&mut self, g: usize, name: &str) {
+        match self.texture_for(g, name) {
+            Some(t) => {
+                self.open_texture(&t);
+                let model = self.icon_model(g, name);
+                if let Some(img) = self.pixel.image() {
+                    self.pixel.used = preview3d::uv_mask(&model, &t, img.width(), img.height());
+                }
+                self.cat = Cat::Pixel;
+                self.home = false;
+            }
+            None => self.fail("오류: 이 항목의 텍스처를 찾지 못했습니다."),
+        }
     }
 
     /// 이 항목의 번역 키 (아이템은 item.* 이 없으면 block.* 을 쓴다)
@@ -1207,7 +1975,7 @@ impl App {
                     }
                     ui.horizontal(|ui| {
                         if theme::block_button(ui, "새 팩 만들기", Kind::Normal, None).clicked() {
-                            self.pick_and_create_pack();
+                            self.open_new_pack();
                         }
                         if theme::block_button(ui, "기존 팩 열기", Kind::Normal, None).clicked() {
                             if let Some(dir) = rfd::FileDialog::new().set_title("pack.mcmeta 가 있는 폴더 선택").pick_folder() {
@@ -1228,6 +1996,8 @@ impl App {
                         }
                         if before != self.ver_idx {
                             self.icons.clear();
+                            self.icon_tex.clear();
+                            self.decoded.clear();
                             self.rebuild_lists();
                         }
                     });
@@ -1243,11 +2013,7 @@ impl App {
                                 self.report(r);
                             }
                             if theme::block_button(ui, "zip 으로 내보내기", Kind::Normal, None).clicked() {
-                                let name = self.pack.as_ref().unwrap().root.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or("pack".into());
-                                if let Some(out) = rfd::FileDialog::new().set_file_name(format!("{name}.zip")).add_filter("zip", &["zip"]).save_file() {
-                                    let r = self.pack.as_ref().unwrap().export_zip(&out).map(|n| format!("파일 {n}개를 {} 로 내보냈습니다.", out.display()));
-                                    self.report(r);
-                                }
+                                self.export_zip_dialog();
                             }
                         });
                     });
@@ -1459,6 +2225,8 @@ impl App {
                 }
                 self.tex.clear();
                 self.icons.clear();
+                self.icon_tex.clear();
+                self.decoded.clear();
             }
             Err(e) => self.fail(format!("오류: {e}")),
         }
@@ -1513,6 +2281,8 @@ impl App {
                         if r.is_ok() {
                             self.tex.invalidate(&self.pixel.rel.clone());
                             self.icons.clear();
+                            self.icon_tex.clear();
+                            self.decoded.clear();
                         }
                         self.report(r);
                     }
@@ -1829,5 +2599,30 @@ impl App {
         if let Some(r) = self.nbt.ui(ui) {
             self.report(r);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_name_sanitized() {
+        assert_eq!(sanitize_folder_name("  내 팩: 1/2?  "), "내 팩 12");
+        assert_eq!(sanitize_folder_name("pack..."), "pack");
+        assert_eq!(sanitize_folder_name("***"), "");
+    }
+
+    #[test]
+    fn numbered_when_folder_taken() {
+        let dir = std::env::temp_dir().join(format!("mcps-free-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("팩")).unwrap();
+        assert_eq!(free_folder(&dir, "팩"), dir.join("팩"), "빈 폴더는 그대로 쓴다");
+        std::fs::write(dir.join("팩/pack.mcmeta"), "{}").unwrap();
+        assert_eq!(free_folder(&dir, "팩"), dir.join("팩 (2)"));
+        std::fs::create_dir_all(dir.join("팩 (2)/assets")).unwrap();
+        assert_eq!(free_folder(&dir, "팩"), dir.join("팩 (3)"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

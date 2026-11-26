@@ -2,6 +2,7 @@
 
 use crate::pack::{Pack, Res, err};
 use crate::colorpick::ColorPicker;
+use crate::settings::{BgStyle, CanvasStyle, HighlightStyle};
 use crate::theme;
 use eframe::egui::{self, Color32, Rect, Sense, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use image::{Rgba, RgbaImage};
@@ -31,6 +32,12 @@ pub struct PixelEditor {
     /// 이번 획을 시작하기 전 상태 (작업 이름, 이미지, 수정됨 여부). 획이 끝날 때 바뀌었으면 히스토리에 남긴다.
     before: Option<(String, RgbaImage, bool)>,
     pub dirty: bool,
+    /// 프레임(애니메이션) 패널을 숨긴다 (스킨 편집용)
+    pub hide_frames: bool,
+    /// 모델이 실제로 쓰는 픽셀 (너비 × 한 프레임 높이). 이 부분은 배경을 파랑·빨강 체크무늬로 강조한다.
+    pub used: Option<Vec<bool>>,
+    /// 캔버스 배경·강조 표시 방식 (설정 화면에서 바꾼다)
+    pub style: CanvasStyle,
     hover: Option<(u32, u32)>,
     picker: ColorPicker,
 }
@@ -57,6 +64,9 @@ impl Default for PixelEditor {
             stroke: false,
             before: None,
             dirty: false,
+            hide_frames: false,
+            used: None,
+            style: CanvasStyle::default(),
             hover: None,
             picker: ColorPicker::default(),
         }
@@ -69,6 +79,7 @@ impl PixelEditor {
     }
 
     pub fn load(&mut self, rel: &str, png: &[u8], mcmeta: Option<&[u8]>) -> Res<()> {
+        self.used = None;
         let img = image::load_from_memory(png).map_err(err("PNG 읽기 실패"))?.to_rgba8();
         *self = PixelEditor { color: self.color, recent: std::mem::take(&mut self.recent), tool: self.tool, grid: self.grid, ..Default::default() };
         self.rel = rel.to_string();
@@ -154,6 +165,20 @@ impl PixelEditor {
 
     pub fn open_picker(&mut self) {
         self.picker.open_with(self.color);
+    }
+
+    /// 스킨 편집용: 프레임 패널을 숨긴 편집기
+    pub fn for_skin() -> Self {
+        PixelEditor { hide_frames: true, ..Default::default() }
+    }
+
+    /// 편집 중인 그림의 화면 텍스처 (ui() 를 부른 뒤 최신)
+    pub fn texture_id(&self) -> Option<egui::TextureId> {
+        self.tex.as_ref().map(|t| t.id())
+    }
+
+    pub fn image(&self) -> Option<&RgbaImage> {
+        self.img.as_ref()
     }
 
     pub fn can_undo(&self) -> bool {
@@ -367,9 +392,13 @@ impl PixelEditor {
         // 캔버스가 영역보다 크면 넘친 부분은 그리지 않으므로, 클릭도 보이는 부분에서만 받는다
         let resp = ui.interact(rect.intersect(area), ui.scope_id().with("canvas"), Sense::click_and_drag());
         let p = ui.painter_at(area);
-        theme::checker(&p, rect, (self.zoom * 4.0).clamp(6.0, 16.0));
+        let mask = self.used.as_ref().filter(|m| self.style.hl_on && m.len() == (w * h) as usize).cloned();
+        self.paint_background(&p, rect, w, h, mask.as_deref());
         let uv = Rect::from_min_max(pos2(x0 as f32 / iw as f32, y0 as f32 / ih as f32), pos2((x0 + w) as f32 / iw as f32, (y0 + h) as f32 / ih as f32));
         p.image(self.tex.as_ref().unwrap().id(), rect, uv, Color32::WHITE);
+        if let (Some(m), HighlightStyle::Outline) = (&mask, self.style.hl_style) {
+            self.paint_outline(&p, rect, w, h, m);
+        }
         p.rect_stroke(rect, 0.0, (1.0, theme::LINE_STRONG), egui::StrokeKind::Outside);
         if self.grid && self.zoom >= 6.0 {
             for i in 1..w {
@@ -416,6 +445,61 @@ impl PixelEditor {
         theme::shadow_text(&p, pos2(area.min.x + 4.0, area.max.y - 14.0), egui::Align2::LEFT_CENTER, &info, theme::font_small(), theme::INK_MUTED);
     }
 
+    /// 캔버스 배경: 설정에 따라 체크무늬나 단색, 모델이 쓰는 영역은 강조 색으로
+    fn paint_background(&self, p: &egui::Painter, rect: Rect, w: u32, h: u32, mask: Option<&[bool]>) {
+        let s = &self.style;
+        let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+        let cell = s.bg_cell.max(1);
+        let mut mesh = egui::Mesh::default();
+        for y in 0..h {
+            for x in 0..w {
+                let odd = ((x / cell) + (y / cell)) % 2 == 1;
+                let used = mask.is_some_and(|m| m[(y * w + x) as usize]);
+                let c = if used && s.hl_style != HighlightStyle::Outline {
+                    match s.hl_style {
+                        HighlightStyle::Checker if odd => rgb(s.hl_b),
+                        _ => rgb(s.hl_a),
+                    }
+                } else {
+                    match s.bg_style {
+                        BgStyle::Checker if odd => rgb(s.bg_b),
+                        _ => rgb(s.bg_a),
+                    }
+                };
+                mesh.add_colored_rect(Rect::from_min_size(pos2(rect.min.x + x as f32 * self.zoom, rect.min.y + y as f32 * self.zoom), vec2(self.zoom, self.zoom)), c);
+            }
+        }
+        p.add(egui::Shape::mesh(mesh));
+    }
+
+    /// 강조 방식이 "테두리"일 때: 쓰는 영역의 바깥 경계선을 그림 위에 그린다
+    fn paint_outline(&self, p: &egui::Painter, rect: Rect, w: u32, h: u32, mask: &[bool]) {
+        let c = self.style.hl_a;
+        let stroke = (2.0, Color32::from_rgb(c[0], c[1], c[2]));
+        let at = |x: i64, y: i64| x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h && mask[(y as u32 * w + x as u32) as usize];
+        let z = self.zoom;
+        for y in 0..h as i64 {
+            for x in 0..w as i64 {
+                if !at(x, y) {
+                    continue;
+                }
+                let (l, t) = (rect.min.x + x as f32 * z, rect.min.y + y as f32 * z);
+                if !at(x, y - 1) {
+                    p.line_segment([pos2(l, t), pos2(l + z, t)], stroke);
+                }
+                if !at(x, y + 1) {
+                    p.line_segment([pos2(l, t + z), pos2(l + z, t + z)], stroke);
+                }
+                if !at(x - 1, y) {
+                    p.line_segment([pos2(l, t), pos2(l, t + z)], stroke);
+                }
+                if !at(x + 1, y) {
+                    p.line_segment([pos2(l + z, t), pos2(l + z, t + z)], stroke);
+                }
+            }
+        }
+    }
+
     fn side_panels(&mut self, ui: &mut Ui, width: f32, iw: u32, ih: u32) {
         let frames = self.frames();
         let tex_id = self.tex.as_ref().unwrap().id();
@@ -454,6 +538,7 @@ impl PixelEditor {
         });
         ui.add_space(theme::SPACE_3);
 
+        if !self.hide_frames {
         // 프레임 (레이어 자리)
         theme::panel(ui, width, |ui| {
             theme::section(ui, "프레임");
@@ -506,6 +591,7 @@ impl PixelEditor {
         });
         ui.add_space(theme::SPACE_3);
 
+        }
         // 히스토리: 누르면 그 단계로 되돌아간다
         theme::panel(ui, width, |ui| {
             theme::section(ui, "히스토리");

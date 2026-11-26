@@ -213,6 +213,14 @@ pub fn build(kind: Kind, t: &Tex, extra: Option<&Tex>) -> Model {
             push_cube(&mut f, t, c([-lx, 12.0, 0.0], leg_o, leg_s, [0.0, 16.0]));
             let left_leg = if tall { c([lx, 12.0, 0.0], leg_o, leg_s, [16.0, 48.0]) } else { c([lx, 12.0, 0.0], leg_o, leg_s, [0.0, 16.0]).mirror() };
             push_cube(&mut f, t, left_leg);
+            if tall {
+                // 64×64 스킨의 겉옷 층: 재킷·소매·바지
+                push_cube(&mut f, t, c([0.0; 3], [-4.0, 0.0, -2.0], [8.0, 12.0, 4.0], [16.0, 32.0]).grow(0.25));
+                push_cube(&mut f, t, c([-5.0, ay, 0.0], arm_r, arm_s, [40.0, 32.0]).grow(0.25));
+                push_cube(&mut f, t, c([5.0, ay, 0.0], arm_l, arm_s, [48.0, 48.0]).grow(0.25));
+                push_cube(&mut f, t, c([-lx, 12.0, 0.0], leg_o, leg_s, [0.0, 32.0]).grow(0.25));
+                push_cube(&mut f, t, c([lx, 12.0, 0.0], leg_o, leg_s, [0.0, 48.0]).grow(0.25));
+            }
         }
         Kind::Creeper => {
             push_cube(&mut f, t, c([0.0, 6.0, 0.0], [-4.0, -8.0, -4.0], [8.0, 8.0, 8.0], [0.0, 0.0]));

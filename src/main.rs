@@ -11,7 +11,9 @@ mod model;
 mod nbt;
 mod pack;
 mod pixel;
+mod settings;
 mod preview3d;
+mod skin;
 mod theme;
 mod versions;
 
@@ -24,7 +26,7 @@ fn window_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("마크 팩 스튜디오")
             .with_inner_size([1320.0, 860.0])
@@ -33,6 +35,14 @@ fn main() -> eframe::Result {
             .with_icon(window_icon()),
         ..Default::default()
     };
+    // Windows 에서는 DirectX 12 로 그린다. wgpu 기본값은 Vulkan 을 먼저 고르는데, 내장 GPU 에서는
+    // 캡처 도구처럼 화면을 덮는 창이 사라질 때 그리기 표면을 다시 만들면서 깜빡일 수 있다.
+    // (환경 변수 WGPU_BACKEND 를 주면 그 값을 따른다)
+    if cfg!(windows) && std::env::var("WGPU_BACKEND").is_err() {
+        let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+        options.wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::CreateNew(setup);
+    }
     eframe::run_native(
         "마크 팩 스튜디오",
         options,
