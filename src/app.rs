@@ -113,6 +113,8 @@ pub struct App {
     skin_pitch: f32,
     /// 스킨 3D 미리보기를 깊이 버퍼로 그린 텍스처
     skin_view: Option<egui::TextureHandle>,
+    /// 시작 화면 배경 타일 (어느 jar 에서 읽었는지, 흙 블록 텍스처)
+    home_bg: Option<(PathBuf, Option<egui::TextureHandle>)>,
     pixel_path: String,
     // 몹 애니메이션
     mob: String,
@@ -177,6 +179,7 @@ impl App {
             skin_yaw: 0.6,
             skin_pitch: 0.25,
             skin_view: None,
+            home_bg: None,
             pixel_path: String::new(),
             mob: "pig".into(),
             jem: None,
@@ -1216,6 +1219,7 @@ impl App {
 // ───────────────────────── 시작 화면 ─────────────────────────
 impl App {
     fn ui_home(&mut self, ui: &mut Ui) {
+        self.paint_home_background(ui);
         let width = 760.0_f32.min(ui.available_width());
         let card = vec2((width - theme::SPACE_6) / 2.0, 104.0);
         ui.vertical_centered(|ui| {
@@ -1224,32 +1228,6 @@ impl App {
             ui.label(RichText::new("마크 팩 스튜디오").font(egui::FontId::new(32.0, theme::bold())));
             ui.add_space(theme::SPACE_2);
             theme::muted(ui, &format!("v{}", env!("CARGO_PKG_VERSION")));
-            ui.add_space(theme::SPACE_6);
-            // 게임 버전: 고른 버전의 jar 로 목록·아이콘·이름을 보여 준다. 없는 버전은 공식 서버에서 내려받는다.
-            let entries = self.version_entries();
-            let labels: Vec<String> = entries.iter().map(|(id, path, _)| if path.is_some() { id.clone() } else { format!("{id}   ·   내려받기") }).collect();
-            let current = self.vanilla.as_ref().map(|v| v.path.clone());
-            let sel = entries.iter().position(|(_, p, _)| p.is_some() && *p == current);
-            let text = sel.map(|i| format!("게임 버전  {}", entries[i].0)).unwrap_or_else(|| "게임 버전 선택".into());
-            if let Some(i) = theme::dropdown(ui, "home-version", &text, 320.0, &labels, sel) {
-                let (id, path, url) = entries[i].clone();
-                match (path, url) {
-                    (Some(p), _) => self.select_jar(&id, &p),
-                    (None, Some(u)) => {
-                        if matches!(&*self.dl.lock().unwrap(), Some(download::State::Running { .. })) {
-                            self.fail("오류: 이미 다른 버전을 내려받는 중입니다.");
-                        } else {
-                            download::start(id, u, self.dl.clone());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let running = self.dl.lock().unwrap().clone();
-            if let Some(download::State::Running { id, done, total }) = running {
-                let mb = |b: u64| b as f64 / 1_048_576.0;
-                theme::muted(ui, &format!("{id} 내려받는 중  {:.1} / {:.1} MB", mb(done), mb(total)));
-            }
             ui.add_space(theme::SPACE_6);
 
             let mut pick: Option<usize> = None;
@@ -1267,10 +1245,11 @@ impl App {
                     for i in row * 2..row * 2 + 2 {
                         let (r, resp) = ui.allocate_exact_size(card, Sense::click());
                         let r = r.shrink2(vec2(2.0, 4.0));
-                        let kind = if i == 0 { Kind::On } else { Kind::Normal };
+                        // 기본은 회색, 마우스를 올리면 초록
+                        let kind = if resp.hovered() { Kind::On } else { Kind::Normal };
                         theme::paint_block(ui.painter(), r, kind, resp.hovered(), resp.is_pointer_button_down_on());
                         let p = ui.painter();
-                        let sub = if i == 0 { theme::ON_ACCENT } else { theme::INK_MUTED };
+                        let sub = if resp.hovered() { theme::ON_ACCENT } else { theme::INK_MUTED };
                         theme::shadow_text(p, pos2(r.min.x + 22.0, r.center().y - 13.0), egui::Align2::LEFT_CENTER, items[i].0, egui::FontId::new(19.0, theme::bold()), theme::INK);
                         theme::shadow_text(p, pos2(r.min.x + 22.0, r.center().y + 16.0), egui::Align2::LEFT_CENTER, items[i].1, theme::font_body(), sub);
                         if resp.clicked() {
@@ -1384,6 +1363,30 @@ impl App {
             }
             None => {}
         }
+    }
+
+    /// 시작 화면 배경: 고른 버전 jar 의 흙 블록을 어둡게 바둑판처럼 깐다 (앱에는 게임 그림을 넣지 않는다)
+    fn paint_home_background(&mut self, ui: &mut Ui) {
+        let Some(jar) = self.vanilla.as_ref().map(|v| v.path.clone()) else { return };
+        if self.home_bg.as_ref().is_none_or(|(p, _)| *p != jar) {
+            let rel = ["assets/minecraft/textures/block/dirt.png", "assets/minecraft/textures/blocks/dirt.png"];
+            let tex = rel
+                .iter()
+                .find_map(|r| pack::read_asset(None, self.vanilla.as_ref(), r))
+                .and_then(|b| image::load_from_memory(&b).ok())
+                .map(|img| {
+                    let img = img.to_rgba8();
+                    let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                    ui.ctx().load_texture("home-bg", ci, egui::TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..egui::TextureOptions::NEAREST })
+                });
+            self.home_bg = Some((jar, tex));
+        }
+        let Some((_, Some(tex))) = &self.home_bg else { return };
+        // 한 블록 = 64pt. 어둡게 칠해 카드와 글자가 묻히지 않게 한다.
+        let r = ui.clip_rect();
+        let tile = 64.0;
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(r.width() / tile, r.height() / tile));
+        ui.painter().image(tex.id(), r, uv, egui::Color32::from_gray(64));
     }
 
     /// 새 리소스팩 창을 연다
@@ -2072,16 +2075,34 @@ impl App {
             self.open_cards.insert("jar", open);
             if open {
                 theme::module_panel(ui, true, |ui| {
-                    let current = self.vanilla.as_ref().map(|v| v.path.clone());
                     let mut pick: Option<(String, PathBuf)> = None;
-                    theme::setting_row(ui, "설치된 버전", |ui| {
-                        let label = current.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or("선택 안 함".into());
-                        let ids: Vec<String> = self.jars.iter().map(|(id, _)| id.clone()).collect();
-                        let sel = self.jars.iter().position(|(_, p)| current.as_ref() == Some(p));
-                        if let Some(i) = theme::dropdown(ui, "jar", &label, 260.0, &ids, sel) {
-                            pick = Some(self.jars[i].clone());
+                    // 설치된 버전과 공식 서버에서 내려받을 수 있는 버전을 한 목록에 보여 준다
+                    theme::setting_row(ui, "게임 버전", |ui| {
+                        let entries = self.version_entries();
+                        let labels: Vec<String> = entries.iter().map(|(id, path, _)| if path.is_some() { id.clone() } else { format!("{id}   ·   내려받기") }).collect();
+                        let current = self.vanilla.as_ref().map(|v| v.path.clone());
+                        let sel = entries.iter().position(|(_, p, _)| p.is_some() && *p == current);
+                        let label = sel.map(|i| entries[i].0.clone()).unwrap_or_else(|| "선택 안 함".into());
+                        if let Some(i) = theme::dropdown(ui, "jar", &label, 260.0, &labels, sel) {
+                            let (id, path, url) = entries[i].clone();
+                            match (path, url) {
+                                (Some(p), _) => pick = Some((id, p)),
+                                (None, Some(u)) => {
+                                    if matches!(&*self.dl.lock().unwrap(), Some(download::State::Running { .. })) {
+                                        self.fail("오류: 이미 다른 버전을 내려받는 중입니다.");
+                                    } else {
+                                        download::start(id, u, self.dl.clone());
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     });
+                    let running = self.dl.lock().unwrap().clone();
+                    if let Some(download::State::Running { id, done, total }) = running {
+                        let mb = |b: u64| b as f64 / 1_048_576.0;
+                        theme::muted(ui, &format!("{id} 내려받는 중  {:.1} / {:.1} MB", mb(done), mb(total)));
+                    }
                     ui.horizontal(|ui| {
                         if theme::block_button(ui, "jar 직접 선택", Kind::Normal, None).clicked() {
                             if let Some(p) = rfd::FileDialog::new().add_filter("Minecraft client", &["jar"]).pick_file() {
