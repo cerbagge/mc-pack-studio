@@ -62,3 +62,11 @@ cargo test
 ## 디자인
 
 화면 규칙은 [`design/`](design/) 의 디자인 시스템(토큰, 컴포넌트 지침)을 따르고, 코드는 [`src/theme.rs`](src/theme.rs) 에 있습니다. 시각 규칙은 Figma 커뮤니티 키트 *Minecraft Hack GUI (4)* 를 이 프로그램에 맞게 바꾼 것입니다. 키트의 그림·글꼴(Minecraft Ten)·로고는 쓰지 않았습니다.
+
+## 라이선스
+
+[MIT](LICENSE) 라이선스입니다.
+
+실행 파일에는 셰이더 컴파일 검사를 위해 [glslang](https://github.com/KhronosGroup/glslang) 이 들어 있습니다. 라이선스 고지는 [THIRD_PARTY_LICENSES/glslang-LICENSE.txt](THIRD_PARTY_LICENSES/glslang-LICENSE.txt) 에 있습니다.
+
+Minecraft 는 Mojang Studios 의 상표입니다. 이 프로젝트는 Mojang·Microsoft 와 관계가 없는 비공식 도구입니다.
