@@ -10,6 +10,7 @@ use crate::pack::{self, CEM_ENTITIES, Pack, Vanilla, read_json};
 use crate::pixel::PixelEditor;
 use crate::preview3d::{self, Model, Textures};
 use crate::settings::{BgStyle, HighlightStyle, Settings};
+use crate::shader_ui::ShaderWorkspace;
 use crate::skin;
 use crate::theme::{self, Kind};
 use crate::versions::{self, McVersion, VERSIONS};
@@ -28,9 +29,10 @@ enum Cat {
     Give,
     Nbt,
     Skin,
+    Shader,
 }
 
-const CATS: [(Cat, &str); 8] = [
+const CATS: [(Cat, &str); 9] = [
     (Cat::Items, "아이템 목록"),
     (Cat::Pack, "팩 정보"),
     (Cat::Model, "3D 모델"),
@@ -39,6 +41,7 @@ const CATS: [(Cat, &str); 8] = [
     (Cat::Give, "아이템 꾸미기"),
     (Cat::Nbt, "NBT 편집"),
     (Cat::Skin, "스킨 만들기"),
+    (Cat::Shader, "셰이더"),
 ];
 
 const GROUPS: [&str; 4] = ["블록", "아이템", "엔티티", "효과"];
@@ -134,6 +137,8 @@ pub struct App {
     cmd_text: String,
     // NBT
     nbt: NbtView,
+    /// 셰이더 작업 공간 (코드 편집 · 후처리 스택 · 셰이더 그래프)
+    shaders: ShaderWorkspace,
 }
 
 impl App {
@@ -196,6 +201,7 @@ impl App {
             enchant_text: String::new(),
             cmd_text: String::new(),
             nbt: NbtView::default(),
+            shaders: ShaderWorkspace::default(),
             home: true,
             help: None,
             new_pack: None,
@@ -237,6 +243,17 @@ impl App {
                 app.skin_yaw = y;
             }
             app.cat = Cat::Skin;
+            app.home = false;
+        }
+        // 화면 점검용: MCPS_SHADER=0|1|2 이면 셰이더 작업 공간의 그 화면(코드 편집·후처리 스택·셰이더 그래프)으로 시작
+        if let Some(m) = std::env::var("MCPS_SHADER").ok().and_then(|v| v.parse::<usize>().ok()) {
+            app.shaders.mode = m.min(2);
+            // MCPS_SHADER_OPEN=경로;경로 이면 그 파일들을 탭으로 열어 둔다
+            if let Ok(list) = std::env::var("MCPS_SHADER_OPEN") {
+                let rels: Vec<&str> = list.split(';').filter(|s| !s.is_empty()).collect();
+                app.shaders.open_for_check(app.vanilla.as_ref(), &rels);
+            }
+            app.cat = Cat::Shader;
             app.home = false;
         }
         // 화면 점검용: MCPS_NEWPACK=1 이면 새 리소스팩 창을 연 채로 시작
@@ -665,6 +682,12 @@ impl eframe::App for App {
                 Cat::Give => self.ui_give(ui),
                 Cat::Nbt => self.ui_nbt(ui),
                 Cat::Skin => self.ui_skin(ui),
+                Cat::Shader => {
+                    let label = self.ver().label;
+                    if let Some((m, err)) = self.shaders.ui(ui, self.pack.as_ref(), self.vanilla.as_ref(), label) {
+                        self.status = Some((m, err));
+                    }
+                }
                 }
             });
     }

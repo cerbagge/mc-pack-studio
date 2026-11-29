@@ -1,6 +1,6 @@
 [package]
 name = "mc-pack-studio"
-version = "1.7.0"
+version = "2.0.0"
 edition = "2024"
 
 [dependencies]
@@ -9,6 +9,7 @@ dirs = "7.0.0"
 eframe = "0.37.0"
 fastnbt = "2.6.3"
 flate2 = "1.1.11"
+glslang = "0.9.1"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
