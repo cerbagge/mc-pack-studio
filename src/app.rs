@@ -3,6 +3,7 @@
 use crate::cem::{self, Preset};
 use crate::download;
 use crate::give::{self, GiveSpec};
+use crate::gui_tex;
 use crate::mobs;
 use crate::model::{self, ImportedModel, ItemMode};
 use crate::nbt::NbtView;
@@ -13,6 +14,7 @@ use crate::settings::{BgStyle, HighlightStyle, Settings};
 use crate::shader_ui::ShaderWorkspace;
 use crate::skin;
 use crate::theme::{self, Kind};
+use crate::update;
 use crate::versions::{self, McVersion, VERSIONS};
 use eframe::egui::{self, Margin, Rect, RichText, Sense, Ui, pos2, vec2};
 use serde_json::Value;
@@ -25,6 +27,7 @@ enum Cat {
     Pack,
     Model,
     Pixel,
+    Gui,
     Mob,
     Give,
     Nbt,
@@ -32,11 +35,12 @@ enum Cat {
     Shader,
 }
 
-const CATS: [(Cat, &str); 9] = [
+const CATS: [(Cat, &str); 10] = [
     (Cat::Items, "아이템 목록"),
     (Cat::Pack, "팩 정보"),
     (Cat::Model, "3D 모델"),
     (Cat::Pixel, "픽셀 편집"),
+    (Cat::Gui, "GUI 화면"),
     (Cat::Mob, "몹 애니메이션"),
     (Cat::Give, "아이템 꾸미기"),
     (Cat::Nbt, "NBT 편집"),
@@ -119,6 +123,15 @@ pub struct App {
     /// 시작 화면 배경 타일 (어느 jar 에서 읽었는지, 흙 블록 텍스처)
     home_bg: Option<(PathBuf, Option<egui::TextureHandle>)>,
     pixel_path: String,
+    // GUI 화면
+    /// textures/gui 아래 PNG (gui 폴더 기준 경로)
+    gui_list: Vec<String>,
+    /// 고른 폴더 (None 이면 전체)
+    gui_folder: Option<String>,
+    gui_search: String,
+    gui_sel: Option<String>,
+    /// '원래대로' 를 한 번 누른 파일 (한 번 더 누르면 지운다)
+    gui_confirm: Option<String>,
     // 몹 애니메이션
     mob: String,
     jem: Option<Value>,
@@ -139,6 +152,13 @@ pub struct App {
     nbt: NbtView,
     /// 셰이더 작업 공간 (코드 편집 · 후처리 스택 · 셰이더 그래프)
     shaders: ShaderWorkspace,
+    /// 새 버전 확인 결과를 기다리는 중 (직접 확인했는지)
+    update_rx: Option<(std::sync::mpsc::Receiver<Result<Option<update::Release>, String>>, bool)>,
+    /// 새 버전 정보와 알림 창
+    update: Option<update::Release>,
+    update_open: bool,
+    /// 새 버전을 내려받아 바꾸는 중
+    update_install_rx: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
 }
 
 impl App {
@@ -186,6 +206,11 @@ impl App {
             skin_view: None,
             home_bg: None,
             pixel_path: String::new(),
+            gui_list: Vec::new(),
+            gui_folder: None,
+            gui_search: String::new(),
+            gui_sel: None,
+            gui_confirm: None,
             mob: "pig".into(),
             jem: None,
             part: 0,
@@ -202,6 +227,10 @@ impl App {
             cmd_text: String::new(),
             nbt: NbtView::default(),
             shaders: ShaderWorkspace::default(),
+            update_rx: None,
+            update: None,
+            update_open: false,
+            update_install_rx: None,
             home: true,
             help: None,
             new_pack: None,
@@ -214,6 +243,11 @@ impl App {
             releases_rx: None,
             dl: Default::default(),
         };
+        // 지난 업데이트에서 남은 실행 파일을 지우고, 새 버전을 확인한다 (개발용 빌드는 확인하지 않음)
+        update::cleanup();
+        if !cfg!(debug_assertions) && !app.settings.skip_update_check {
+            app.start_update_check(false);
+        }
         if app.releases.is_empty() {
             // 런처가 받아 둔 버전 목록이 없으면 서버에서 받아 온다
             let (tx, rx) = std::sync::mpsc::channel();
@@ -248,12 +282,21 @@ impl App {
         // 화면 점검용: MCPS_SHADER=0|1|2 이면 셰이더 작업 공간의 그 화면(코드 편집·후처리 스택·셰이더 그래프)으로 시작
         if let Some(m) = std::env::var("MCPS_SHADER").ok().and_then(|v| v.parse::<usize>().ok()) {
             app.shaders.mode = m.min(2);
+            // MCPS_SHADER_PANEL=1 이면 아래 패널을 펼친 채로 시작
+            app.shaders.panel_open = std::env::var("MCPS_SHADER_PANEL").is_ok();
             // MCPS_SHADER_OPEN=경로;경로 이면 그 파일들을 탭으로 열어 둔다
             if let Ok(list) = std::env::var("MCPS_SHADER_OPEN") {
                 let rels: Vec<&str> = list.split(';').filter(|s| !s.is_empty()).collect();
                 app.shaders.open_for_check(app.vanilla.as_ref(), &rels);
             }
             app.cat = Cat::Shader;
+            app.home = false;
+        }
+        // 화면 점검용: MCPS_GUI=container/furnace.png 이면 GUI 화면 탭에서 그 파일을 고른 채로 시작
+        if let Ok(rel) = std::env::var("MCPS_GUI") {
+            app.gui_folder = Some(gui_tex::folder(&rel).to_string());
+            app.gui_sel = Some(rel);
+            app.cat = Cat::Gui;
             app.home = false;
         }
         // 화면 점검용: MCPS_NEWPACK=1 이면 새 리소스팩 창을 연 채로 시작
@@ -342,7 +385,12 @@ impl App {
 
     fn rebuild_lists(&mut self) {
         self.lists = Default::default();
+        self.gui_list.clear();
         let Some(v) = &self.vanilla else { return };
+        self.gui_list = v.list(gui_tex::ROOT, ".png").iter().map(|p| p[gui_tex::ROOT.len()..].to_string()).collect();
+        if self.gui_folder.as_ref().is_some_and(|f| !self.gui_list.iter().any(|r| gui_tex::folder(r) == f)) {
+            self.gui_folder = None;
+        }
         let mut blocks = v.stems("assets/minecraft/blockstates/");
         // 팩 버전이 아니라 jar 에 실제로 있는 폴더로 정한다 (1.20 팩을 26.x jar 로 볼 때도 맞게)
         let mut items = if v.has_prefix("assets/minecraft/items/") {
@@ -595,12 +643,14 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.poll_downloads(ui.ctx());
+        self.poll_update(ui.ctx());
         self.diag_log(ui.ctx());
         self.handle_dropped_files(ui.ctx());
         self.menu_bar(ui);
         self.help_window(ui.ctx());
         self.new_pack_window(ui.ctx());
         self.settings_window(ui.ctx());
+        self.update_window(ui.ctx());
         // 캔버스 표시 설정은 두 편집기에 같이 쓴다
         self.pixel.style = self.settings.canvas.clone();
         self.skin.style = self.settings.canvas.clone();
@@ -678,6 +728,7 @@ impl eframe::App for App {
                 Cat::Pack => self.ui_pack(ui),
                 Cat::Model => self.ui_model(ui),
                 Cat::Pixel => self.ui_pixel(ui),
+                Cat::Gui => self.ui_gui(ui),
                 Cat::Mob => self.ui_mob(ui),
                 Cat::Give => self.ui_give(ui),
                 Cat::Nbt => self.ui_nbt(ui),
@@ -725,6 +776,112 @@ enum Help {
     Guide,
     Keys,
     About,
+}
+
+// ───────────────────────── 업데이트 ─────────────────────────
+impl App {
+    /// 새 버전 확인을 백그라운드에서 시작한다. manual 이면 결과(최신임·실패)도 상태 줄에 알린다.
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::check());
+        });
+        self.update_rx = Some((rx, manual));
+        if manual {
+            self.ok("새 버전을 확인하는 중입니다…");
+        }
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+        if let Some((rx, manual)) = &self.update_rx {
+            let manual = *manual;
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.update_rx = None;
+                    match r {
+                        Ok(Some(rel)) => {
+                            self.update = Some(rel);
+                            self.update_open = true;
+                        }
+                        Ok(None) if manual => self.ok(format!("최신 버전(v{})을 쓰고 있습니다.", env!("CARGO_PKG_VERSION"))),
+                        Err(e) if manual => self.fail(format!("오류: 새 버전 확인 실패: {e}")),
+                        _ => {}
+                    }
+                }
+                Err(TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(300)),
+                Err(TryRecvError::Disconnected) => self.update_rx = None,
+            }
+        }
+        if let Some(rx) = &self.update_install_rx {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.update_install_rx = None;
+                    match r {
+                        Ok(exe) => match std::process::Command::new(&exe).spawn() {
+                            Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(e) => self.fail(format!("업데이트는 끝났지만 다시 실행하지 못했습니다. 앱을 직접 다시 켜 주십시오: {e}")),
+                        },
+                        Err(e) => {
+                            self.fail(format!("오류: 업데이트 실패: {e}"));
+                            self.update_open = false;
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(200)),
+                Err(TryRecvError::Disconnected) => self.update_install_rx = None,
+            }
+        }
+    }
+
+    fn update_window(&mut self, ctx: &egui::Context) {
+        if !self.update_open {
+            return;
+        }
+        let Some(rel) = self.update.clone() else { return };
+        let busy = self.update_install_rx.is_some();
+        let unsaved = self.pixel.dirty || self.skin.dirty || self.shaders.dirty_count() > 0;
+        let mut open = true;
+        egui::Window::new("업데이트").open(&mut open).collapsible(false).resizable(false).default_width(480.0).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(RichText::new(format!("새 버전 v{} 이 나왔습니다. (지금 v{})", rel.version, env!("CARGO_PKG_VERSION"))).font(theme::font_label()));
+            ui.label("'지금 업데이트'를 누르면 새 버전을 내려받아 실행 파일을 바꾼 뒤 앱을 다시 시작합니다.");
+            if unsaved {
+                ui.label(RichText::new("저장하지 않은 작업(픽셀 편집·스킨·셰이더)이 있습니다. 업데이트하면 사라지므로 먼저 저장하십시오.").color(theme::GOLD));
+            }
+            if busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("내려받는 중입니다…");
+                });
+            }
+            ui.add_space(theme::SPACE_2);
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    if theme::block_button(ui, "지금 업데이트", Kind::On, Some(160.0)).clicked() {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let r = rel.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(update::install(&r));
+                        });
+                        self.update_install_rx = Some(rx);
+                    }
+                    if theme::block_button(ui, "바뀐 점 보기", Kind::Normal, None).clicked() && !rel.page.is_empty() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(&rel.page));
+                    }
+                    if theme::block_button(ui, "나중에", Kind::Normal, None).clicked() {
+                        self.update_open = false;
+                    }
+                });
+            });
+        });
+        if !open && !busy {
+            self.update_open = false;
+        }
+    }
 }
 
 // ───────────────────────── 메뉴 막대 ─────────────────────────
@@ -862,6 +1019,18 @@ impl App {
             self.help = Some(Help::Keys);
         }
         ui.separator();
+        match self.update.as_ref().map(|r| r.version.clone()) {
+            Some(v) => {
+                if ui.button(format!("새 버전 v{v} 으로 업데이트…")).clicked() {
+                    self.update_open = true;
+                }
+            }
+            None => {
+                if ui.add_enabled(self.update_rx.is_none(), egui::Button::new("업데이트 확인")).clicked() {
+                    self.start_update_check(true);
+                }
+            }
+        }
         if ui.button("마크 팩 스튜디오 정보").clicked() {
             self.help = Some(Help::About);
         }
@@ -884,6 +1053,7 @@ impl App {
                         ("2. 아이템 목록", "아이템을 고르면 오른쪽에서 이름·설명을 바꾸고 텍스처 편집, 3D 모델 적용으로 넘어갈 수 있습니다."),
                         ("3. 3D 모델", "블록벤치(.bbmodel)나 Java 모델(.json)을 아이템·블록에 씌웁니다."),
                         ("4. 픽셀 편집", "텍스처를 직접 고치고, 프레임을 추가해 텍스처 애니메이션을 만듭니다."),
+                        ("4-1. GUI 화면", "인벤토리·상자·화로 같은 보관함 화면과 버튼·핫바·하트 같은 화면 그림을 골라 픽셀 편집기로 고치거나 PNG 로 바꿉니다."),
                         ("5. 몹 애니메이션", "OptiFine CEM(.jem)으로 몹 모델에 움직임을 넣습니다. 게임에 OptiFine 이나 EMF 가 있어야 보입니다."),
                         ("6. 아이템 꾸미기", "이름·설명(색·효과 서식)·인챈트 광택 등을 넣은 /give 명령어를 만듭니다."),
                         ("7. NBT 편집", "월드의 level.dat 같은 저장된 태그를 보고 고칩니다. 저장할 때 원본을 자동으로 백업합니다."),
@@ -895,7 +1065,7 @@ impl App {
                 }
                 Help::Keys => {
                     egui::Grid::new("keys").num_columns(2).spacing(vec2(24.0, 10.0)).show(ui, |ui| {
-                        for (k, d) in [("Ctrl + Z", "되돌리기 (픽셀 편집)"), ("Ctrl + Y", "다시 실행 (픽셀 편집)"), ("마우스 휠", "확대·축소 (픽셀 편집)"), ("Esc", "색 선택 창 닫기")] {
+                        for (k, d) in [("Ctrl + Z", "되돌리기 (픽셀 편집)"), ("Ctrl + Y", "다시 실행 (픽셀 편집)"), ("마우스 휠", "확대·축소 (픽셀 편집)"), ("Esc", "색 선택 창 닫기"), ("Ctrl + S", "현재 파일을 팩에 반영 (셰이더)"), ("Ctrl + J", "아래 패널 열기·닫기 (셰이더)")] {
                             ui.label(RichText::new(k).font(theme::font_code()));
                             ui.label(d);
                             ui.end_row();
@@ -980,6 +1150,14 @@ impl App {
                 if theme::mini_button(ui, "초기화", false).clicked() {
                     let d = crate::settings::CanvasStyle::default();
                     (c.hl_on, c.hl_style, c.hl_a, c.hl_b) = (d.hl_on, d.hl_style, d.hl_a, d.hl_b);
+                }
+            });
+            ui.add_space(theme::SPACE_5);
+            theme::section(ui, "업데이트");
+            theme::setting_row(ui, "시작할 때 새 버전 확인", |ui| {
+                let mut on = !self.settings.skip_update_check;
+                if theme::checkbox(ui, &mut on).changed() {
+                    self.settings.skip_update_check = !on;
                 }
             });
             ui.add_space(theme::SPACE_5);
@@ -2400,6 +2578,204 @@ impl App {
         ui.add_space(theme::SPACE_5);
         self.pixel.ui(ui);
     }
+}
+
+// ───────────────────────── GUI 화면 ─────────────────────────
+impl App {
+    fn ui_gui(&mut self, ui: &mut Ui) {
+        theme::heading(ui, "GUI 화면");
+        ui.add_space(theme::SPACE_3);
+        if self.vanilla.is_none() {
+            theme::muted(ui, "jar 가 없어 GUI 그림을 읽을 수 없습니다. 팩 정보에서 jar 를 고르십시오.");
+            return;
+        }
+        let folders = gui_tex::folders(&self.gui_list);
+        ui.horizontal(|ui| {
+            let mut items = vec![format!("전체 ({})", self.gui_list.len())];
+            items.extend(folders.iter().map(|(f, n)| format!("{} {n}", gui_tex::folder_label(f))));
+            let sel = match &self.gui_folder {
+                None => Some(0),
+                Some(f) => folders.iter().position(|(d, _)| d == f).map(|i| i + 1),
+            };
+            let text = sel.and_then(|i| items.get(i)).cloned().unwrap_or_default();
+            if let Some(i) = theme::dropdown(ui, "gui-folder", &text, 380.0, &items, sel) {
+                self.gui_folder = if i == 0 { None } else { Some(folders[i - 1].0.clone()) };
+            }
+            ui.add_space(theme::SPACE_5);
+            ui.label("검색");
+            theme::field(ui, &mut self.gui_search, 220.0, true);
+        });
+        theme::muted(ui, "보관함 화면(인벤토리·상자·화로)은 container 폴더, 1.20.2 이상의 버튼·핫바·하트 같은 작은 그림은 sprites 폴더에 있습니다.");
+        ui.add_space(theme::SPACE_3);
+
+        let q = self.gui_search.trim().to_lowercase();
+        let names: Vec<String> = self
+            .gui_list
+            .iter()
+            .filter(|r| self.gui_folder.as_ref().is_none_or(|f| gui_tex::folder(r) == f))
+            .filter(|r| q.is_empty() || r.to_lowercase().contains(&q) || gui_tex::label(r).is_some_and(|l| l.to_lowercase().contains(&q)))
+            .cloned()
+            .collect();
+        let panel_w = 380.0;
+        let list_w = ui.available_width() - panel_w - theme::SPACE_6;
+        let height = ui.available_height();
+        let row_h = 48.0;
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(vec2(list_w, height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                if names.is_empty() {
+                    theme::muted(ui, "조건에 맞는 그림이 없습니다.");
+                }
+                egui::ScrollArea::vertical().id_salt("scroll-gui").auto_shrink([false, false]).show_rows(ui, row_h, names.len(), |ui, range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for rel in &names[range] {
+                        self.gui_row(ui, rel, list_w - 14.0, row_h);
+                    }
+                });
+            });
+            ui.add_space(theme::SPACE_6 - ui.spacing().item_spacing.x);
+            ui.allocate_ui_with_layout(vec2(panel_w, height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                egui::ScrollArea::vertical().id_salt("scroll-gui-panel").auto_shrink([false, false]).show(ui, |ui| match self.gui_sel.clone() {
+                    Some(rel) => self.gui_panel(ui, &rel, panel_w - 12.0),
+                    None => {
+                        theme::muted(ui, "왼쪽 목록에서 바꿀 그림을 고르십시오.");
+                    }
+                });
+            });
+        });
+    }
+
+    fn gui_in_pack(&self, rel: &str) -> bool {
+        self.pack.as_ref().is_some_and(|p| p.path(&format!("{}{rel}", gui_tex::ROOT)).is_file())
+    }
+
+    fn gui_row(&mut self, ui: &mut Ui, rel: &str, w: f32, h: f32) {
+        let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+        let sel = self.gui_sel.as_deref() == Some(rel);
+        let p = ui.painter().clone();
+        let row = r.shrink2(vec2(0.0, 2.0));
+        if sel {
+            theme::notched_fill(&p, row, theme::NOTCH_SM, theme::ACCENT);
+        } else if resp.hovered() {
+            theme::notched_fill(&p, row, theme::NOTCH_SM, theme::SURFACE_3);
+        }
+        let thumb = Rect::from_min_size(pos2(row.min.x + 6.0, row.center().y - 18.0), vec2(36.0, 36.0));
+        theme::checker(&p, thumb, 6.0);
+        let full = format!("{}{rel}", gui_tex::ROOT);
+        if let Some((id, [tw, th])) = self.tex.get(ui.ctx(), self.pack.as_ref(), self.vanilla.as_ref(), &full) {
+            p.image(id, fit(thumb, tw as f32, th as f32), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
+        }
+        let file = rel.rsplit('/').next().unwrap_or(rel);
+        let title = gui_tex::label(rel).unwrap_or_else(|| file.trim_end_matches(".png").to_string());
+        let (ink, sub) = if sel { (theme::ON_ACCENT, theme::ON_ACCENT) } else { (theme::INK, theme::INK_MUTED) };
+        let x = thumb.max.x + 12.0;
+        let clip = p.with_clip_rect(Rect::from_min_max(row.min, pos2(row.max.x - 60.0, row.max.y)).intersect(ui.clip_rect()));
+        theme::shadow_text(&clip, pos2(x, row.center().y - 9.0), egui::Align2::LEFT_CENTER, &title, theme::font_label(), ink);
+        clip.text(pos2(x, row.center().y + 11.0), egui::Align2::LEFT_CENTER, rel, theme::font_small(), sub);
+        if self.gui_in_pack(rel) {
+            p.text(pos2(row.max.x - 10.0, row.center().y), egui::Align2::RIGHT_CENTER, "팩", theme::font_label(), if sel { theme::ON_ACCENT } else { theme::GOLD });
+        }
+        if resp.clicked() {
+            self.gui_sel = Some(rel.to_string());
+            self.gui_confirm = None;
+        }
+    }
+
+    fn gui_panel(&mut self, ui: &mut Ui, rel: &str, width: f32) {
+        let full = format!("{}{rel}", gui_tex::ROOT);
+        let in_pack = self.gui_in_pack(rel);
+        let tex = self.tex.get(ui.ctx(), self.pack.as_ref(), self.vanilla.as_ref(), &full);
+        let meta = pack::read_asset(self.pack.as_ref(), self.vanilla.as_ref(), &format!("{full}.mcmeta")).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        theme::panel(ui, width, |ui| {
+            let w = ui.available_width();
+            let (r, _) = ui.allocate_exact_size(vec2(w, w * 0.8), Sense::hover());
+            theme::checker(ui.painter(), r, 8.0);
+            if let Some((id, [tw, th])) = tex {
+                // 정수 배율로 그려야 픽셀이 고르게 보인다
+                let scale = (r.width() / tw as f32).min(r.height() / th as f32);
+                let scale = if scale >= 1.0 { scale.floor() } else { scale };
+                let img = Rect::from_center_size(r.center(), vec2(tw as f32 * scale, th as f32 * scale));
+                ui.painter().image(id, img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
+            }
+            ui.add_space(theme::SPACE_3);
+            let file = rel.rsplit('/').next().unwrap_or(rel).trim_end_matches(".png").to_string();
+            ui.add(egui::Label::new(RichText::new(gui_tex::label(rel).unwrap_or(file)).font(theme::font_display())).wrap());
+            ui.add(egui::Label::new(RichText::new(rel).font(theme::font_code()).color(theme::INK_MUTED)).wrap());
+            ui.add_space(theme::SPACE_2);
+            ui.horizontal(|ui| {
+                if let Some((_, [tw, th])) = tex {
+                    theme::chip(ui, &format!("{tw}×{th}px"), theme::INK_MUTED);
+                }
+                if in_pack {
+                    theme::chip(ui, "팩에서 바꿈", theme::GOLD);
+                } else {
+                    theme::chip(ui, "게임 원본", theme::INK_MUTED);
+                }
+            });
+            for line in meta.as_ref().map(gui_tex::describe_meta).unwrap_or_default() {
+                ui.add(egui::Label::new(RichText::new(line).font(theme::font_small()).color(theme::CYAN)).wrap());
+            }
+            ui.add_space(theme::SPACE_5);
+            theme::section(ui, "편집");
+            if theme::block_button(ui, "픽셀 편집기에서 열기", Kind::On, Some(w - 4.0)).clicked() {
+                self.open_texture(&full);
+                self.cat = Cat::Pixel;
+            }
+            ui.add_enabled_ui(self.pack.is_some(), |ui| {
+                if theme::block_button(ui, "PNG 로 바꾸기…", Kind::Normal, Some(w - 4.0)).on_disabled_hover_text("팩을 먼저 열거나 만들어야 바꿀 수 있습니다").clicked() {
+                    if let Some(f) = rfd::FileDialog::new().add_filter("PNG", &["png"]).pick_file() {
+                        let r = self.replace_gui_png(&full, &f, tex.map(|t| t.1));
+                        self.report(r);
+                    }
+                }
+            });
+            if theme::block_button(ui, "PNG 로 내보내기…", Kind::Normal, Some(w - 4.0)).on_hover_text("다른 그림 프로그램에서 고친 뒤 'PNG 로 바꾸기' 로 다시 넣을 수 있습니다").clicked() {
+                let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
+                if let Some(out) = rfd::FileDialog::new().add_filter("PNG", &["png"]).set_file_name(&name).save_file() {
+                    match pack::read_asset(self.pack.as_ref(), self.vanilla.as_ref(), &full).map(|b| std::fs::write(&out, b)) {
+                        Some(Ok(())) => self.ok(format!("{} 에 저장했습니다.", out.display())),
+                        Some(Err(e)) => self.fail(format!("오류: 저장 실패: {e}")),
+                        None => self.fail("오류: 그림을 읽지 못했습니다."),
+                    }
+                }
+            }
+            if in_pack {
+                let confirming = self.gui_confirm.as_deref() == Some(rel);
+                let label = if confirming { "한 번 더 누르면 팩에서 지웁니다" } else { "게임 원본으로 되돌리기" };
+                if theme::block_button(ui, label, Kind::Normal, Some(w - 4.0)).on_hover_text("팩에 넣은 이 그림 파일을 지워 게임 원본이 보이게 합니다").clicked() {
+                    if confirming {
+                        self.pack.as_ref().unwrap().remove(&full);
+                        self.tex.invalidate(&full);
+                        self.gui_confirm = None;
+                        self.ok(format!("{full} 을(를) 팩에서 지웠습니다."));
+                    } else {
+                        self.gui_confirm = Some(rel.to_string());
+                    }
+                }
+            }
+        });
+    }
+
+    /// 고른 PNG 를 팩의 GUI 경로에 넣는다. 원본과 크기가 다르면 알려 준다 (고해상도 팩은 2배·4배 크기를 쓴다).
+    fn replace_gui_png(&mut self, full: &str, f: &std::path::Path, orig: Option<[usize; 2]>) -> pack::Res<String> {
+        let bytes = std::fs::read(f).map_err(pack::err("PNG 읽기 실패"))?;
+        let img = image::load_from_memory(&bytes).map_err(pack::err("PNG 형식 오류"))?;
+        let pack = self.pack.as_ref().ok_or("팩을 먼저 열거나 만드십시오.")?;
+        pack.write(full, &bytes)?;
+        self.tex.invalidate(full);
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let note = match orig {
+            Some([ow, oh]) if [ow, oh] != [w, h] && w * oh == h * ow => format!(" ({w}×{h}, 원본의 {:.1}배 고해상도)", w as f32 / ow as f32),
+            Some([ow, oh]) if [ow, oh] != [w, h] => format!(" (주의: 크기 {w}×{h} 가 원본 {ow}×{oh} 와 비율이 달라 게임에서 어긋나 보일 수 있습니다)"),
+            _ => String::new(),
+        };
+        Ok(format!("{full} 을(를) 팩에 넣었습니다{note}."))
+    }
+}
+
+/// tw×th 그림을 r 안에 비율을 지켜 가운데 맞춘 영역
+fn fit(r: Rect, tw: f32, th: f32) -> Rect {
+    let s = (r.width() / tw).min(r.height() / th);
+    Rect::from_center_size(r.center(), vec2(tw * s, th * s))
 }
 
 // ───────────────────────── 몹 애니메이션 ─────────────────────────

@@ -27,8 +27,6 @@ impl Buffer {
 }
 
 const MODES: [&str; 3] = ["코드 편집", "후처리 스택", "셰이더 그래프"];
-const RIGHT_TABS: [&str; 5] = ["연결", "입력·상수", "정보", "원본 비교", "검사"];
-const FILTERS: [&str; 5] = ["전체", "버텍스", "프래그먼트", "공통 코드", "후처리"];
 
 pub struct ShaderWorkspace {
     /// 목록을 만든 jar·팩 (바뀌면 다시 읽는다)
@@ -38,12 +36,20 @@ pub struct ShaderWorkspace {
     files: Vec<String>,
     pack_set: HashSet<String>,
     vanilla_set: HashSet<String>,
-    filter: usize,
     search: String,
     only_pack: bool,
     tabs: Vec<Buffer>,
     active: Option<usize>,
     right_tab: usize,
+    /// 아래 패널(문제·연결 등)을 펼쳤는지
+    pub panel_open: bool,
+    /// 정보 줄을 눌러 옮길 세로 스크롤 위치 (다음 프레임에 적용)
+    ruler_jump: Option<f32>,
+    /// 탐색기에서 펼친 폴더
+    open_dirs: HashSet<String>,
+    /// 편집기 커서 (줄, 열) - 상태 표시줄에 보여 준다
+    cursor: (usize, usize),
+    ver_label: String,
     pub mode: usize,
     /// 파일별로 켜 둔 #ifdef 이름
     defines: HashMap<String, Vec<String>>,
@@ -63,7 +69,6 @@ pub struct ShaderWorkspace {
     /// 활성 탭이 바뀌어 탭 줄을 그 탭까지 스크롤해야 함
     scroll_tab: bool,
     log: Vec<String>,
-    log_open: bool,
     new_open: bool,
     new_kind: usize,
     new_name: String,
@@ -92,12 +97,16 @@ impl Default for ShaderWorkspace {
             files: Vec::new(),
             pack_set: HashSet::new(),
             vanilla_set: HashSet::new(),
-            filter: 0,
             search: String::new(),
             only_pack: false,
             tabs: Vec::new(),
             active: None,
             right_tab: 0,
+            panel_open: false,
+            ruler_jump: None,
+            open_dirs: HashSet::new(),
+            cursor: (1, 1),
+            ver_label: String::new(),
             mode: 0,
             defines: HashMap::new(),
             issues: Vec::new(),
@@ -112,7 +121,6 @@ impl Default for ShaderWorkspace {
             close_confirm: None,
             scroll_tab: false,
             log: Vec::new(),
-            log_open: false,
             new_open: false,
             new_kind: 0,
             new_name: String::new(),
@@ -196,6 +204,7 @@ impl ShaderWorkspace {
 
     fn open(&mut self, pack: Option<&Pack>, vanilla: Option<&Vanilla>, rel: &str) {
         self.scroll_tab = true;
+        self.open_dirs.insert(folder_of(rel));
         if let Some(i) = self.tabs.iter().position(|b| b.rel == rel) {
             self.active = Some(i);
             return;
@@ -217,6 +226,11 @@ impl ShaderWorkspace {
     }
 
     /// 화면 점검용: 파일 여러 개를 열어 둔다 (마지막 파일만 미리 보기 탭)
+    /// 팩에 반영하지 않은 탭 수
+    pub fn dirty_count(&self) -> usize {
+        self.tabs.iter().filter(|b| b.dirty()).count()
+    }
+
     pub fn open_for_check(&mut self, vanilla: Option<&Vanilla>, rels: &[&str]) {
         self.ensure(None, vanilla);
         for (i, r) in rels.iter().enumerate() {
@@ -276,30 +290,25 @@ impl ShaderWorkspace {
 
     pub fn ui(&mut self, ui: &mut Ui, pack: Option<&Pack>, vanilla: Option<&Vanilla>, ver_label: &str) -> Status {
         self.ensure(pack, vanilla);
+        self.ver_label = ver_label.to_string();
         let mut status: Status = None;
-        // 머리글
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("셰이더 작업 공간").font(theme::font_display()));
-            ui.add_space(theme::SPACE_4);
-            let gen_label = match self.generation {
-                Gen::None => "셰이더 없음 (1.7 이하)",
-                Gen::PostOnly => "후처리만 (1.8–1.16)",
-                Gen::Legacy => "코어 + 후처리 체인 (1.17–1.21.1)",
-                Gen::Effect => "코어 + 후처리 효과 (1.21.2+)",
-            };
-            theme::chip(ui, &format!("Java {ver_label} · GLSL {}", self.glsl), theme::CYAN);
-            theme::chip(ui, gen_label, theme::INK_MUTED);
-            theme::chip(ui, &format!("파일 {}개 · 팩 {}개", self.files.len(), self.pack_set.len()), theme::INK_MUTED);
-        });
-        ui.add_space(theme::SPACE_2);
+        // 머리글 한 줄: 화면 고르기 + 버전, 오른쪽에 반영 · 검사·백업 메뉴
         ui.horizontal(|ui| {
             theme::segmented(ui, &mut self.mode, &MODES);
+            ui.add_space(theme::SPACE_4);
+            theme::chip(ui, &format!("Java {ver_label} · GLSL {}", self.glsl), theme::CYAN).on_hover_text(self.gen_label());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(s) = self.top_buttons(ui, pack, vanilla) {
                     status = Some(s);
                 }
             });
         });
+        // Ctrl+S: 현재 파일을 팩에 반영 (VS Code 의 저장)
+        if self.mode == 0 && pack.is_some() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+            if let Some(s) = self.save_current(pack) {
+                status = Some(s);
+            }
+        }
         ui.add_space(theme::SPACE_2);
         if self.generation == Gen::None {
             theme::muted(ui, "이 게임 버전(jar)에는 셰이더가 없습니다. 후처리는 1.8 부터, 코어 셰이더는 1.17 부터 쓸 수 있습니다. 시작 화면에서 다른 버전을 고르거나 내려받아 주세요.");
@@ -313,95 +322,139 @@ impl ShaderWorkspace {
         s.or(status)
     }
 
-    fn top_buttons(&mut self, ui: &mut Ui, pack: Option<&Pack>, vanilla: Option<&Vanilla>) -> Option<(String, bool)> {
+    fn gen_label(&self) -> &'static str {
+        match self.generation {
+            Gen::None => "셰이더 없음 (1.7 이하)",
+            Gen::PostOnly => "후처리만 (1.8–1.16)",
+            Gen::Legacy => "코어 + 후처리 체인 (1.17–1.21.1)",
+            Gen::Effect => "코어 + 후처리 효과 (1.21.2+)",
+        }
+    }
+
+    /// 오른쪽부터 그린다: ⋯(검사·백업) 메뉴, 모두 반영, 현재 파일 반영
+    fn top_buttons(&mut self, ui: &mut Ui, pack: Option<&Pack>, vanilla: Option<&Vanilla>) -> Status {
         let mut status = None;
+        ui.spacing_mut().interact_size.y = 27.0;
+        ui.menu_button(RichText::new("  ⋯  ").font(theme::font_label()), |ui| {
+            ui.spacing_mut().interact_size.y = 28.0;
+            ui.set_min_width(220.0);
+            if ui.button("코드·참조 검사").on_hover_text("팩 파일과 열린 파일을 모두 컴파일하고 참조를 확인합니다").clicked() {
+                status = Some(self.check_all(pack, vanilla));
+                ui.close();
+            }
+            ui.separator();
+            ui.add_enabled_ui(pack.is_some(), |ui| {
+                if ui.button("백업 저장…").clicked() {
+                    status = self.backup_save(pack);
+                    ui.close();
+                }
+                if ui.button("백업 불러오기…").clicked() {
+                    status = self.backup_load(pack, vanilla);
+                    ui.close();
+                }
+            });
+        })
+        .response
+        .on_hover_text("검사 · 백업");
         let dirty = self.tabs.iter().filter(|b| b.dirty()).count();
         ui.add_enabled_ui(pack.is_some() && dirty > 0, |ui| {
-            if theme::block_button(ui, &format!("모두 팩에 반영 ({dirty})"), theme::Kind::On, None).clicked() {
-                let mut n = 0;
-                let mut err = None;
-                if let Some(p) = pack {
-                    self.auto_backup(p);
-                }
-                for i in 0..self.tabs.len() {
-                    if self.tabs[i].dirty() {
-                        match self.save_buffer(pack, i) {
-                            Ok(_) => n += 1,
-                            Err(e) => err = Some(e),
-                        }
-                    }
-                }
-                status = Some(match err {
-                    Some(e) => (format!("오류: {e}"), true),
-                    None => (format!("셰이더 파일 {n}개를 팩에 반영했습니다."), false),
-                });
+            if theme::mini_button(ui, &format!("모두 반영 ({dirty})"), false).on_hover_text("열린 파일의 수정을 모두 팩에 저장합니다").clicked() {
+                status = Some(self.save_all(pack));
             }
         });
         let cur_dirty = self.active.and_then(|i| self.tabs.get(i)).is_some_and(|b| b.dirty());
         ui.add_enabled_ui(pack.is_some() && cur_dirty, |ui| {
-            if theme::block_button(ui, "현재 파일 반영", theme::Kind::Normal, None).clicked() {
-                if let (Some(i), Some(p)) = (self.active, pack) {
-                    self.auto_backup(p);
-                    status = Some(match self.save_buffer(pack, i) {
-                        Ok(rel) => (format!("{} 을(를) 팩에 반영했습니다.", shader::display_id(&rel)), false),
-                        Err(e) => (format!("오류: {e}"), true),
-                    });
-                }
+            let why = if pack.is_none() { "팩을 먼저 열거나 만드십시오" } else { "수정한 내용이 없습니다" };
+            if theme::mini_button(ui, "현재 파일 반영", cur_dirty).on_hover_text("Ctrl+S").on_disabled_hover_text(why).clicked() {
+                status = self.save_current(pack);
             }
         });
-        ui.add_enabled_ui(pack.is_some(), |ui| {
-            if theme::block_button(ui, "백업 불러오기", theme::Kind::Normal, None).clicked() {
-                if let (Some(p), Some(f)) = (pack, rfd::FileDialog::new().add_filter("백업 zip", &["zip"]).set_directory(shader::backup_dir()).pick_file()) {
-                    let before = self.auto_backup(p);
-                    status = Some(match shader::restore_zip(&p.root, &f) {
-                        Ok(n) => {
-                            self.note(format!("백업 불러오기: {} ({n}개)", f.display()));
-                            // 열린 탭은 되돌린 내용으로 다시 읽는다
-                            for b in &mut self.tabs {
-                                if let Some(t) = read_disk(Some(p), vanilla, &b.rel) {
-                                    b.text = t.clone();
-                                    b.saved = t;
-                                }
-                            }
-                            self.key = None;
-                            let tail = before.map(|b| format!(" 덮어쓰기 전 상태는 {} 에 보관했습니다.", b.display())).unwrap_or_default();
-                            (format!("백업에서 셰이더 파일 {n}개를 되돌렸습니다.{tail}"), false)
-                        }
-                        Err(e) => (format!("오류: {e}"), true),
-                    });
+        status
+    }
+
+    fn save_current(&mut self, pack: Option<&Pack>) -> Status {
+        let (i, p) = (self.active?, pack?);
+        if !self.tabs.get(i)?.dirty() {
+            return None;
+        }
+        self.auto_backup(p);
+        Some(match self.save_buffer(pack, i) {
+            Ok(rel) => (format!("{} 을(를) 팩에 반영했습니다.", shader::display_id(&rel)), false),
+            Err(e) => (format!("오류: {e}"), true),
+        })
+    }
+
+    fn save_all(&mut self, pack: Option<&Pack>) -> (String, bool) {
+        let mut n = 0;
+        let mut err = None;
+        if let Some(p) = pack {
+            self.auto_backup(p);
+        }
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].dirty() {
+                match self.save_buffer(pack, i) {
+                    Ok(_) => n += 1,
+                    Err(e) => err = Some(e),
                 }
             }
-            if theme::block_button(ui, "백업 저장", theme::Kind::Normal, None).clicked() {
-                if let Some(p) = pack {
-                    let name = format!("shaders-{}.zip", chrono::Local::now().format("%Y%m%d-%H%M%S"));
-                    let dir = shader::backup_dir();
-                    let _ = std::fs::create_dir_all(&dir);
-                    if let Some(out) = rfd::FileDialog::new().add_filter("zip", &["zip"]).set_directory(&dir).set_file_name(&name).save_file() {
-                        status = Some(match shader::backup_zip(&p.root, &out) {
-                            Ok(n) => {
-                                self.note(format!("백업 저장: {} ({n}개)", out.display()));
-                                (format!("팩의 셰이더 파일 {n}개를 {} 에 백업했습니다.", out.display()), false)
-                            }
-                            Err(e) => (format!("오류: {e}"), true),
-                        });
+        }
+        match err {
+            Some(e) => (format!("오류: {e}"), true),
+            None => (format!("셰이더 파일 {n}개를 팩에 반영했습니다."), false),
+        }
+    }
+
+    fn backup_load(&mut self, pack: Option<&Pack>, vanilla: Option<&Vanilla>) -> Status {
+        let p = pack?;
+        let f = rfd::FileDialog::new().add_filter("백업 zip", &["zip"]).set_directory(shader::backup_dir()).pick_file()?;
+        let before = self.auto_backup(p);
+        Some(match shader::restore_zip(&p.root, &f) {
+            Ok(n) => {
+                self.note(format!("백업 불러오기: {} ({n}개)", f.display()));
+                // 열린 탭은 되돌린 내용으로 다시 읽는다
+                for b in &mut self.tabs {
+                    if let Some(t) = read_disk(Some(p), vanilla, &b.rel) {
+                        b.text = t.clone();
+                        b.saved = t;
                     }
                 }
+                self.key = None;
+                let tail = before.map(|b| format!(" 덮어쓰기 전 상태는 {} 에 보관했습니다.", b.display())).unwrap_or_default();
+                (format!("백업에서 셰이더 파일 {n}개를 되돌렸습니다.{tail}"), false)
             }
-        });
-        if theme::block_button(ui, "코드·참조 검사", theme::Kind::Normal, None).on_hover_text("팩 파일과 열린 파일을 모두 컴파일하고 참조를 확인합니다").clicked() {
-            let targets: Vec<String> = self.files.iter().filter(|f| self.pack_set.contains(*f) || self.tabs.iter().any(|b| &b.rel == *f)).cloned().collect();
-            let mut all = Vec::new();
-            for f in &targets {
-                all.extend(self.check_file(pack, vanilla, f));
+            Err(e) => (format!("오류: {e}"), true),
+        })
+    }
+
+    fn backup_save(&mut self, pack: Option<&Pack>) -> Status {
+        let p = pack?;
+        let name = format!("shaders-{}.zip", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+        let dir = shader::backup_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let out = rfd::FileDialog::new().add_filter("zip", &["zip"]).set_directory(&dir).set_file_name(&name).save_file()?;
+        Some(match shader::backup_zip(&p.root, &out) {
+            Ok(n) => {
+                self.note(format!("백업 저장: {} ({n}개)", out.display()));
+                (format!("팩의 셰이더 파일 {n}개를 {} 에 백업했습니다.", out.display()), false)
             }
-            let errors = all.iter().filter(|i| i.error).count();
-            status = Some((format!("파일 {}개를 검사했습니다: 오류 {errors}개, 경고 {}개.", targets.len(), all.len() - errors), errors > 0));
-            self.note(format!("코드·참조 검사: 파일 {}개, 오류 {errors}개", targets.len()));
-            self.all_issues = Some(all);
-            self.right_tab = 4;
-            self.mode = 0;
+            Err(e) => (format!("오류: {e}"), true),
+        })
+    }
+
+    fn check_all(&mut self, pack: Option<&Pack>, vanilla: Option<&Vanilla>) -> (String, bool) {
+        let targets: Vec<String> = self.files.iter().filter(|f| self.pack_set.contains(*f) || self.tabs.iter().any(|b| &b.rel == *f)).cloned().collect();
+        let mut all = Vec::new();
+        for f in &targets {
+            all.extend(self.check_file(pack, vanilla, f));
         }
-        status
+        let errors = all.iter().filter(|i| i.error).count();
+        self.note(format!("코드·참조 검사: 파일 {}개, 오류 {errors}개", targets.len()));
+        let msg = (format!("파일 {}개를 검사했습니다: 오류 {errors}개, 경고 {}개.", targets.len(), all.len() - errors), errors > 0);
+        self.all_issues = Some(all);
+        self.right_tab = 4;
+        self.panel_open = true;
+        self.mode = 0;
+        msg
     }
 
     /// 파일 하나 검사 (열린 탭의 고친 내용 기준)
@@ -421,108 +474,145 @@ impl ShaderWorkspace {
 
     // ───────────────────────── 코드 편집 ─────────────────────────
 
+    /// VS Code 배치: 왼쪽 탐색기 · 가운데 편집기 · 아래 패널(문제·연결 등) · 맨 아래 상태 표시줄
     fn ui_code(&mut self, ui: &mut Ui, pack: Option<&Pack>, vanilla: Option<&Vanilla>) -> Status {
         let mut status = None;
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::J)) {
+            self.panel_open = !self.panel_open;
+        }
         let full = ui.available_rect_before_wrap();
         let left_w = 250.0;
-        let right_w = 330.0;
-        let left = Rect::from_min_size(full.min, vec2(left_w, full.height()));
-        let right = Rect::from_min_max(pos2(full.max.x - right_w, full.min.y), full.max);
-        let mid = Rect::from_min_max(pos2(left.max.x + theme::SPACE_4, full.min.y), pos2(right.min.x - theme::SPACE_4, full.max.y));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
-            if let Some(s) = self.file_list(ui, pack, vanilla) {
+        let bar_h = 24.0;
+        let panel_h = if self.panel_open { (full.height() * 0.32).clamp(150.0, 260.0) } else { 0.0 };
+        let body = Rect::from_min_max(full.min, pos2(full.max.x, full.max.y - bar_h));
+        let left = Rect::from_min_size(body.min, vec2(left_w, body.height()));
+        let panel = Rect::from_min_max(pos2(left.max.x + 1.0, body.max.y - panel_h), body.max);
+        let mid = Rect::from_min_max(pos2(left.max.x + 1.0, body.min.y), pos2(body.max.x, panel.min.y));
+        let bar = Rect::from_min_max(pos2(full.min.x, body.max.y), full.max);
+        let p = ui.painter();
+        p.rect_filled(left, 0.0, theme::SURFACE_1);
+        p.line_segment([left.right_top(), left.right_bottom()], egui::Stroke::new(1.0, theme::LINE));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(left.shrink2(vec2(8.0, 6.0))), |ui| {
+            if let Some(s) = self.explorer(ui, pack, vanilla) {
                 status = Some(s);
             }
         });
-        ui.scope_builder(egui::UiBuilder::new().max_rect(mid), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(mid.shrink2(vec2(8.0, 0.0))), |ui| {
             if let Some(s) = self.editor(ui, pack, vanilla) {
                 status = Some(s);
             }
         });
-        ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| self.inspector(ui, pack, vanilla));
+        if self.panel_open {
+            ui.painter().line_segment([panel.left_top(), panel.right_top()], egui::Stroke::new(1.0, theme::LINE_STRONG));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(panel.shrink2(vec2(8.0, 4.0))), |ui| self.bottom_panel(ui, pack, vanilla));
+        }
+        self.status_bar(ui, bar);
         ui.allocate_rect(full, Sense::hover());
         status
     }
 
-    fn file_list(&mut self, ui: &mut Ui, pack: Option<&Pack>, vanilla: Option<&Vanilla>) -> Status {
+    /// VS Code 식 탐색기: 폴더 트리, 파일 오른쪽에 상태 글자 (M 팩에서 수정 · U 팩 새 파일 · ● 반영 안 됨 · N 아직 팩에 없음)
+    fn explorer(&mut self, ui: &mut Ui, pack: Option<&Pack>, vanilla: Option<&Vanilla>) -> Status {
         let mut status = None;
-        theme::field(ui, &mut self.search, ui.available_width(), false).on_hover_text("파일 이름·경로 검색");
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-            for (i, f) in FILTERS.iter().enumerate() {
-                if theme::mini_button(ui, f, self.filter == i).clicked() {
-                    self.filter = i;
-                }
-            }
-        });
         ui.horizontal(|ui| {
-            theme::checkbox(ui, &mut self.only_pack);
-            ui.label(RichText::new("팩 파일 · 수정 중만").font(theme::font_small()));
-        });
-        let q = self.search.trim().to_lowercase();
-        let shown: Vec<String> = self
-            .files
-            .iter()
-            .filter(|f| {
-                let k = Kind::of(f);
-                let pass = match self.filter {
-                    1 => k == Kind::Vertex,
-                    2 => k == Kind::Fragment,
-                    3 => k == Kind::Include,
-                    4 => shader::is_post(f),
-                    _ => true,
-                };
-                pass && (q.is_empty() || f.to_lowercase().contains(&q))
-                    && (!self.only_pack || self.pack_set.contains(*f) || self.tabs.iter().any(|b| &b.rel == *f && b.dirty()))
-            })
-            .cloned()
-            .collect();
-        theme::muted(ui, format!("{}개 파일", shown.len()));
-        let list_h = (ui.available_height() - if self.new_open { 230.0 } else { 40.0 }).max(80.0);
-        let mut to_open = None;
-        egui::ScrollArea::vertical().id_salt("shader_files").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            let active_rel = self.active.and_then(|i| self.tabs.get(i)).map(|b| b.rel.clone());
-            for f in &shown {
-                let w = ui.available_width();
-                let (r, resp) = ui.allocate_exact_size(vec2(w, 44.0), Sense::click());
-                let on = active_rel.as_deref() == Some(f.as_str());
-                let p = ui.painter();
-                theme::notched_fill(p, r, theme::NOTCH_SM, if on { theme::SURFACE_DEEP } else if resp.hovered() { theme::SURFACE_3 } else { theme::SURFACE_2 });
-                if on {
-                    p.rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), 0.0, theme::ACCENT_TEXT);
+            ui.label(RichText::new("탐색기").font(theme::font_small()).color(theme::INK_MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if theme::mini_button(ui, "+", self.new_open).on_hover_text("새 파일 · 가져오기").clicked() {
+                    self.new_open = !self.new_open;
                 }
-                let src = if self.tabs.iter().any(|b| &b.rel == f && b.dirty()) {
-                    ("수정 중", theme::GOLD)
-                } else if self.pack_set.contains(f) {
-                    if self.vanilla_set.contains(f) { ("팩 수정", theme::ACCENT_TEXT) } else { ("팩 새 파일", theme::ACCENT_TEXT) }
-                } else if self.vanilla_set.contains(f) {
-                    ("게임 원본", theme::INK_MUTED)
-                } else {
-                    ("새 파일", theme::GOLD)
-                };
-                let clip = p.with_clip_rect(r.shrink(2.0));
-                clip.text(r.min + vec2(10.0, 6.0), egui::Align2::LEFT_TOP, shader::display_id(f), theme::font_small(), theme::INK);
-                clip.text(r.min + vec2(10.0, 24.0), egui::Align2::LEFT_TOP, format!("{} · {}", Kind::of(f).label(), src.0), theme::font_small(), src.1);
-                if resp.clicked() || resp.double_clicked() {
-                    to_open = Some((f.clone(), resp.double_clicked()));
+                if theme::mini_button(ui, "팩", self.only_pack).on_hover_text("팩에 있는 파일과 수정 중인 파일만 보기").clicked() {
+                    self.only_pack = !self.only_pack;
+                }
+                if theme::mini_button(ui, "접기", false).on_hover_text("폴더 모두 접기").clicked() {
+                    self.open_dirs.clear();
+                }
+            });
+        });
+        theme::field(ui, &mut self.search, ui.available_width(), false).on_hover_text("파일 이름·경로 검색 (예: blur, .fsh)");
+        if self.new_open {
+            ui.add_space(theme::SPACE_1);
+            if let Some(s) = self.new_file_ui(ui, pack) {
+                status = Some(s);
+            }
+            ui.separator();
+        }
+        let q = self.search.trim().to_lowercase();
+        let mut tree: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for f in &self.files {
+            if (q.is_empty() || f.to_lowercase().contains(&q)) && (!self.only_pack || self.pack_set.contains(f) || self.tabs.iter().any(|b| &b.rel == f && b.dirty())) {
+                tree.entry(folder_of(f)).or_default().push(f.clone());
+            }
+        }
+        // 찾는 중이면 폴더를 모두 펼친다
+        let expand_all = !q.is_empty() || self.only_pack;
+        let mut to_open = None;
+        let mut toggle = None;
+        ui.add_space(theme::SPACE_1);
+        egui::ScrollArea::vertical().id_salt("shader_files").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if tree.is_empty() {
+                theme::muted(ui, "맞는 파일이 없습니다.");
+            }
+            let active_rel = self.active.and_then(|i| self.tabs.get(i)).map(|b| b.rel.clone());
+            let w = ui.available_width();
+            for (dir, files) in &tree {
+                let open = expand_all || self.open_dirs.contains(dir);
+                let (r, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
+                let p = ui.painter();
+                if resp.hovered() {
+                    p.rect_filled(r, 0.0, theme::SURFACE_2);
+                }
+                p.text(pos2(r.min.x + 4.0, r.center().y), egui::Align2::LEFT_CENTER, if open { "▾" } else { "▸" }, theme::font_small(), theme::INK_MUTED);
+                p.with_clip_rect(r.shrink2(vec2(0.0, 1.0))).text(pos2(r.min.x + 18.0, r.center().y), egui::Align2::LEFT_CENTER, dir, theme::font_small(), theme::INK);
+                p.text(pos2(r.max.x - 6.0, r.center().y), egui::Align2::RIGHT_CENTER, files.len().to_string(), theme::font_small(), theme::INK_MUTED);
+                if resp.clicked() {
+                    toggle = Some(dir.clone());
+                }
+                if !open {
+                    continue;
+                }
+                for f in files {
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
+                    let on = active_rel.as_deref() == Some(f.as_str());
+                    let p = ui.painter();
+                    if on {
+                        p.rect_filled(r, 0.0, theme::SURFACE_DEEP);
+                        p.rect_filled(Rect::from_min_size(r.min, vec2(2.0, r.height())), 0.0, theme::ACCENT_TEXT);
+                    } else if resp.hovered() {
+                        p.rect_filled(r, 0.0, theme::SURFACE_2);
+                    }
+                    let (icon, icon_c) = kind_icon(f);
+                    p.text(pos2(r.min.x + 22.0, r.center().y), egui::Align2::LEFT_CENTER, icon, egui::FontId::monospace(11.0), icon_c);
+                    let name = f.rsplit('/').next().unwrap_or(f);
+                    let (mark, mark_c, state) = if self.tabs.iter().any(|b| &b.rel == f && b.dirty()) {
+                        ("●", theme::GOLD, "수정 중 (팩에 반영 안 됨)")
+                    } else if self.pack_set.contains(f) {
+                        if self.vanilla_set.contains(f) { ("M", theme::ACCENT_TEXT, "팩에서 수정함") } else { ("U", theme::ACCENT_TEXT, "팩에 새로 만든 파일") }
+                    } else if self.vanilla_set.contains(f) {
+                        ("", theme::INK_MUTED, "게임 원본")
+                    } else {
+                        ("N", theme::GOLD, "새 파일 (아직 팩에 없음)")
+                    };
+                    let name_c = if mark.is_empty() { theme::INK } else { mark_c };
+                    p.with_clip_rect(Rect::from_min_max(r.min, pos2(r.max.x - 20.0, r.max.y))).text(pos2(r.min.x + 40.0, r.center().y), egui::Align2::LEFT_CENTER, name, theme::font_small(), name_c);
+                    p.text(pos2(r.max.x - 6.0, r.center().y), egui::Align2::RIGHT_CENTER, mark, theme::font_small(), mark_c);
+                    let resp = resp.on_hover_text(format!("{}\n{} · {state}", shader::display_id(f), Kind::of(f).label()));
+                    if resp.clicked() || resp.double_clicked() {
+                        to_open = Some((f.clone(), resp.double_clicked()));
+                    }
                 }
             }
         });
+        if let Some(d) = toggle {
+            if !self.open_dirs.remove(&d) {
+                self.open_dirs.insert(d);
+            }
+        }
         if let Some((f, pin)) = to_open {
             self.open(pack, vanilla, &f);
             if pin {
                 self.pin(&f);
-            }
-        }
-        ui.add_space(theme::SPACE_2);
-        let arrow = if self.new_open { "▾" } else { "▸" };
-        if ui.add(egui::Label::new(RichText::new(format!("{arrow} 새 파일 · 가져오기")).font(theme::font_label())).sense(Sense::click())).clicked() {
-            self.new_open = !self.new_open;
-        }
-        if self.new_open {
-            if let Some(s) = self.new_file_ui(ui, pack) {
-                status = Some(s);
             }
         }
         status
@@ -632,71 +722,80 @@ impl ShaderWorkspace {
             return None;
         };
         let rel = self.tabs[ai].rel.clone();
-        // 경로 (VS Code 의 이동 경로처럼 › 로 나눔)
-        ui.label(RichText::new(shader::display_id(&rel).replace([':', '/'], "  ›  ")).font(theme::font_small()).color(theme::INK_MUTED));
-        // 편집 도구
+        // 이동 경로 (VS Code 처럼 › 로 나눔) + 오른쪽에 편집 도구
         let id = egui::Id::unique(("shader_code", rel.as_str()));
         ui.horizontal(|ui| {
-            if theme::mini_button(ui, "찾기·바꾸기", self.show_find).on_hover_text("Ctrl+F").clicked() {
-                self.show_find = !self.show_find;
-            }
-            let orig = read_disk(None, vanilla, &rel);
-            ui.add_enabled_ui(orig.is_some(), |ui| {
-                if theme::mini_button(ui, "게임 원본으로", false).on_hover_text("편집기 내용을 게임 원본으로 바꿉니다 (반영 전까지 팩은 그대로)").clicked() {
-                    if let Some(o) = orig.clone() {
-                        self.tabs[ai].text = o;
-                        self.note(format!("게임 원본으로 되돌림: {}", shader::display_id(&rel)));
-                    }
-                }
-            });
-            ui.add_enabled_ui(self.pack_set.contains(&rel), |ui| {
-                if theme::mini_button(ui, "팩에서 수정 제거", false).on_hover_text("팩의 이 파일을 지워 게임 원본을 쓰게 합니다 (지우기 전에 자동 백업)").clicked() {
-                    if let Some(p) = pack {
-                        let backup = self.auto_backup(p);
-                        p.remove(&rel);
-                        self.pack_set.remove(&rel);
-                        let back = read_disk(None, vanilla, &rel).unwrap_or_default();
-                        self.tabs[ai].text = back.clone();
-                        self.tabs[ai].saved = back;
-                        if !self.vanilla_set.contains(&rel) {
-                            self.files.retain(|f| f != &rel);
+            ui.label(RichText::new(shader::display_id(&rel).replace([':', '/'], "  ›  ")).font(theme::font_small()).color(theme::INK_MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let orig = read_disk(None, vanilla, &rel);
+                ui.spacing_mut().interact_size.y = 27.0;
+                ui.menu_button(RichText::new(" ⋯ ").font(theme::font_label()), |ui| {
+                    ui.spacing_mut().interact_size.y = 28.0;
+                    ui.set_min_width(240.0);
+                    if ui.add_enabled(orig.is_some(), egui::Button::new("게임 원본으로 되돌리기")).on_hover_text("편집기 내용을 게임 원본으로 바꿉니다 (반영 전까지 팩은 그대로)").clicked() {
+                        if let Some(o) = orig.clone() {
+                            self.tabs[ai].text = o;
+                            self.note(format!("게임 원본으로 되돌림: {}", shader::display_id(&rel)));
                         }
-                        self.note(format!("팩에서 제거: {}", shader::display_id(&rel)));
-                        let tail = backup.map(|b| format!(" (백업: {})", b.display())).unwrap_or_default();
-                        status = Some((format!("팩에서 {} 을(를) 지웠습니다.{tail}", shader::display_id(&rel)), false));
+                        ui.close();
                     }
-                }
-            });
-            if theme::mini_button(ui, "코드 파일 저장", false).on_hover_text("PC 의 다른 위치에 파일로 저장합니다").clicked() {
-                let name = rel.rsplit('/').next().unwrap_or("shader.txt").to_string();
-                if let Some(out) = rfd::FileDialog::new().set_file_name(&name).save_file() {
-                    status = Some(match std::fs::write(&out, &self.tabs[ai].text) {
-                        Ok(()) => (format!("{} 에 저장했습니다.", out.display()), false),
-                        Err(e) => (format!("오류: {e}"), true),
-                    });
-                }
-            }
-            let mut st = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-            let cur = (st.cursor.char_range().unwrap_or_default(), self.tabs[ai].text.clone());
-            let mut undoer = st.undoer();
-            ui.add_enabled_ui(undoer.has_undo(&cur), |ui| {
-                if theme::mini_button(ui, "↶", false).on_hover_text("되돌리기 (Ctrl+Z)").clicked() {
-                    if let Some((r, t)) = undoer.undo(&cur).cloned() {
-                        self.tabs[ai].text = t;
-                        st.cursor.set_char_range(Some(r));
-                        st.set_undoer(undoer.clone());
-                        st.clone().store(ui.ctx(), id);
+                    if ui.add_enabled(self.pack_set.contains(&rel), egui::Button::new("팩에서 수정 제거")).on_hover_text("팩의 이 파일을 지워 게임 원본을 쓰게 합니다 (지우기 전에 자동 백업)").clicked() {
+                        if let Some(p) = pack {
+                            let backup = self.auto_backup(p);
+                            p.remove(&rel);
+                            self.pack_set.remove(&rel);
+                            let back = read_disk(None, vanilla, &rel).unwrap_or_default();
+                            self.tabs[ai].text = back.clone();
+                            self.tabs[ai].saved = back;
+                            if !self.vanilla_set.contains(&rel) {
+                                self.files.retain(|f| f != &rel);
+                            }
+                            self.note(format!("팩에서 제거: {}", shader::display_id(&rel)));
+                            let tail = backup.map(|b| format!(" (백업: {})", b.display())).unwrap_or_default();
+                            status = Some((format!("팩에서 {} 을(를) 지웠습니다.{tail}", shader::display_id(&rel)), false));
+                        }
+                        ui.close();
                     }
-                }
-            });
-            ui.add_enabled_ui(undoer.has_redo(&cur), |ui| {
-                if theme::mini_button(ui, "↷", false).on_hover_text("다시 (Ctrl+Y)").clicked() {
-                    if let Some((r, t)) = undoer.redo(&cur).cloned() {
-                        self.tabs[ai].text = t;
-                        st.cursor.set_char_range(Some(r));
-                        st.set_undoer(undoer.clone());
-                        st.store(ui.ctx(), id);
+                    ui.separator();
+                    if ui.button("다른 위치에 파일로 저장…").clicked() {
+                        let name = rel.rsplit('/').next().unwrap_or("shader.txt").to_string();
+                        if let Some(out) = rfd::FileDialog::new().set_file_name(&name).save_file() {
+                            status = Some(match std::fs::write(&out, &self.tabs[ai].text) {
+                                Ok(()) => (format!("{} 에 저장했습니다.", out.display()), false),
+                                Err(e) => (format!("오류: {e}"), true),
+                            });
+                        }
+                        ui.close();
                     }
+                })
+                .response
+                .on_hover_text("되돌리기 · 팩에서 제거 · 파일로 저장");
+                let mut st = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                let cur = (st.cursor.char_range().unwrap_or_default(), self.tabs[ai].text.clone());
+                let mut undoer = st.undoer();
+                ui.add_enabled_ui(undoer.has_redo(&cur), |ui| {
+                    if theme::mini_button(ui, "↷", false).on_hover_text("다시 (Ctrl+Y)").clicked() {
+                        if let Some((r, t)) = undoer.redo(&cur).cloned() {
+                            self.tabs[ai].text = t;
+                            st.cursor.set_char_range(Some(r));
+                            st.set_undoer(undoer.clone());
+                            st.clone().store(ui.ctx(), id);
+                        }
+                    }
+                });
+                ui.add_enabled_ui(undoer.has_undo(&cur), |ui| {
+                    if theme::mini_button(ui, "↶", false).on_hover_text("되돌리기 (Ctrl+Z)").clicked() {
+                        if let Some((r, t)) = undoer.undo(&cur).cloned() {
+                            self.tabs[ai].text = t;
+                            st.cursor.set_char_range(Some(r));
+                            st.set_undoer(undoer.clone());
+                            st.store(ui.ctx(), id);
+                        }
+                    }
+                });
+                if theme::mini_button(ui, "찾기", self.show_find).on_hover_text("찾기·바꾸기 (Ctrl+F)").clicked() {
+                    self.show_find = !self.show_find;
                 }
             });
         });
@@ -723,109 +822,123 @@ impl ShaderWorkspace {
         });
         let is_json = !Kind::of(&rel).is_glsl();
         let find = if self.show_find { self.find.clone() } else { String::new() };
-        // 편집기 + 줄 번호
-        let log_h = if self.log_open { 150.0 } else { 34.0 };
-        let edit_h = (ui.available_height() - log_h - 30.0).max(120.0);
+        // 편집기 + 줄 번호 + 오른쪽 정보 줄 (VS Code 의 스크롤 막대 표시)
+        let edit_h = (ui.available_height() - 10.0).max(120.0);
         let mut cursor_line = (1, 1);
         let mut changed = false;
+        let guides = indent_guides(&self.tabs[ai].text);
+        let modified = changed_lines(&self.tabs[ai].saved, &self.tabs[ai].text);
+        let find_lines: Vec<usize> = if find.is_empty() { Vec::new() } else { self.tabs[ai].text.split('\n').enumerate().filter(|(_, l)| l.contains(find.as_str())).map(|(i, _)| i).collect() };
+        let line_count = guides.len();
+        let jump_offset = self.ruler_jump.take();
+        let ruler_w = 14.0;
+        let mut view = None;
+        let mut ruler_target = None;
         let frame = egui::Frame::new().fill(theme::SURFACE_0).stroke(egui::Stroke::new(1.0, theme::LINE_STRONG)).inner_margin(4);
         frame.show(ui, |ui| {
-            egui::ScrollArea::both().id_salt(("shader_scroll", rel.as_str())).max_height(edit_h).auto_shrink([false, false]).show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    let gutter_w = 44.0;
-                    let (gutter, _) = ui.allocate_exact_size(vec2(gutter_w, 10.0), Sense::hover());
-                    let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-                        let mut job = highlight(buf.as_str(), is_json, &error_lines, &find);
-                        job.wrap.max_width = wrap;
-                        ui.fonts_mut(|f| f.layout_job(job))
-                    };
-                    let out = egui::TextEdit::multiline(&mut self.tabs[ai].text)
-                        .id(id)
-                        .code_editor()
-                        .lock_focus(true)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(30)
-                        .frame(egui::Frame::NONE)
-                        .layouter(&mut layouter)
-                        .show(ui);
-                    changed = out.response.changed();
-                    // 줄 번호
-                    let p = ui.painter();
-                    let mut line = 1;
-                    let mut new_para = true;
-                    for row in &out.galley.rows {
-                        if new_para {
-                            let y = out.galley_pos.y + row.min_y();
-                            let c = match error_lines.get(&(line - 1)) {
-                                Some(true) => theme::DANGER,
-                                Some(false) => theme::GOLD,
-                                None => theme::INK_MUTED,
-                            };
-                            p.text(pos2(gutter.min.x + gutter_w - 8.0, y), egui::Align2::RIGHT_TOP, line.to_string(), theme::font_code(), c);
-                            line += 1;
-                        }
-                        new_para = row.ends_with_newline;
+            ui.horizontal_top(|ui| {
+                let code_w = (ui.available_width() - ruler_w - ui.spacing().item_spacing.x).max(100.0);
+                ui.allocate_ui_with_layout(vec2(code_w, edit_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    let mut sa = egui::ScrollArea::vertical()
+                        .id_salt(("shader_scroll", rel.as_str()))
+                        .max_height(edit_h)
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                    if let Some(y) = jump_offset {
+                        sa = sa.vertical_scroll_offset(y);
                     }
-                    if let Some(r) = out.cursor_range {
-                        let idx = r.primary.index;
-                        let before: String = self.tabs[ai].text.chars().take(idx.0).collect();
-                        let l = before.matches('\n').count() + 1;
-                        let col = before.rsplit('\n').next().map(|s| s.chars().count()).unwrap_or(0) + 1;
-                        cursor_line = (l, col);
-                    }
-                    // 오류 줄로 이동
-                    if let Some(target) = self.pending_jump.take() {
-                        let text = &self.tabs[ai].text;
-                        let idx: usize = text.split('\n').take(target).map(|l| l.chars().count() + 1).sum();
-                        let mut st = out.state.clone();
-                        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(idx))));
-                        st.store(ui.ctx(), id);
-                        ui.memory_mut(|m| m.request_focus(id));
-                        let pos = out.galley.pos_from_cursor(egui::text::CCursor::new(idx));
-                        let rect = pos.translate(out.galley_pos.to_vec2()).expand(40.0);
-                        ui.scroll_to_rect(rect, Some(egui::Align::Center));
-                    }
+                    let o = sa.show(ui, |ui| {
+                        egui::ScrollArea::horizontal().id_salt(("shader_hscroll", rel.as_str())).auto_shrink([false, true]).show(ui, |ui| {
+                            ui.horizontal_top(|ui| {
+                                let gutter_w = 44.0;
+                                let (gutter, _) = ui.allocate_exact_size(vec2(gutter_w, 10.0), Sense::hover());
+                                let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+                                    let mut job = highlight(buf.as_str(), is_json, &error_lines, &find);
+                                    job.wrap.max_width = wrap;
+                                    ui.fonts_mut(|f| f.layout_job(job))
+                                };
+                                let out = egui::TextEdit::multiline(&mut self.tabs[ai].text)
+                                    .id(id)
+                                    .code_editor()
+                                    .lock_focus(true)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(30)
+                                    .frame(egui::Frame::NONE)
+                                    .layouter(&mut layouter)
+                                    .show(ui);
+                                changed = out.response.changed();
+                                // 줄마다 화면 위치 (자동 줄바꿈이 없어 보통 한 줄 = 한 행)
+                                let mut rows: Vec<(f32, f32)> = Vec::new();
+                                let mut new_para = true;
+                                for row in &out.galley.rows {
+                                    if new_para {
+                                        rows.push((row.min_y(), row.max_y()));
+                                    } else if let Some(last) = rows.last_mut() {
+                                        last.1 = row.max_y();
+                                    }
+                                    new_para = row.ends_with_newline;
+                                }
+                                let p = ui.painter();
+                                let space_w = p.layout_no_wrap(" ".repeat(10), theme::font_code(), theme::INK).size().x / 10.0;
+                                for (i, (t, b)) in rows.iter().enumerate() {
+                                    let (top, bottom) = (out.galley_pos.y + t, out.galley_pos.y + b);
+                                    // 줄 번호
+                                    let c = match error_lines.get(&i) {
+                                        Some(true) => theme::DANGER,
+                                        Some(false) => theme::GOLD,
+                                        None => theme::INK_MUTED,
+                                    };
+                                    p.text(pos2(gutter.min.x + gutter_w - 8.0, top), egui::Align2::RIGHT_TOP, (i + 1).to_string(), theme::font_code(), c);
+                                    // 반영 전과 달라진 줄: 줄 번호 옆 초록 막대
+                                    if modified.get(i).copied().unwrap_or(false) {
+                                        p.rect_filled(Rect::from_min_max(pos2(gutter.max.x - 4.0, top), pos2(gutter.max.x - 1.0, bottom)), 0.0, theme::ACCENT_TEXT);
+                                    }
+                                    // 들여쓰기 안내선 (4칸마다)
+                                    for k in 0..guides.get(i).copied().unwrap_or(0) {
+                                        let x = (out.galley_pos.x + k as f32 * 4.0 * space_w).round() + 0.5;
+                                        p.line_segment([pos2(x, top), pos2(x, bottom)], egui::Stroke::new(1.0, INDENT_GUIDE));
+                                    }
+                                }
+                                if let Some(r) = out.cursor_range {
+                                    let idx = r.primary.index;
+                                    let before: String = self.tabs[ai].text.chars().take(idx.0).collect();
+                                    let l = before.matches('\n').count() + 1;
+                                    let col = before.rsplit('\n').next().map(|s| s.chars().count()).unwrap_or(0) + 1;
+                                    cursor_line = (l, col);
+                                }
+                                // 오류 줄로 이동
+                                if let Some(target) = self.pending_jump.take() {
+                                    let text = &self.tabs[ai].text;
+                                    let idx: usize = text.split('\n').take(target).map(|l| l.chars().count() + 1).sum();
+                                    let mut st = out.state.clone();
+                                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(idx))));
+                                    st.store(ui.ctx(), id);
+                                    ui.memory_mut(|m| m.request_focus(id));
+                                    let pos = out.galley.pos_from_cursor(egui::text::CCursor::new(idx));
+                                    let rect = pos.translate(out.galley_pos.to_vec2()).expand(40.0);
+                                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                                }
+                            });
+                        });
+                    });
+                    view = Some((o.state.clamped_offset().y, o.content_size.y, o.inner_rect.height()));
                 });
+                let (ruler, resp) = ui.allocate_exact_size(vec2(ruler_w, edit_h), Sense::click_and_drag());
+                if let Some(v) = view {
+                    let marks = RulerMarks { lines: line_count, errors: &error_lines, finds: &find_lines, modified: &modified, cursor: cursor_line.0.saturating_sub(1) };
+                    ruler_target = overview_ruler(ui, ruler, &resp, v, &marks);
+                }
             });
         });
+        if let Some(y) = ruler_target {
+            self.ruler_jump = Some(y);
+            ui.ctx().request_repaint();
+        }
         if changed {
             self.last_edit = now;
             self.tabs[ai].pinned = true;
         }
-        let b = &self.tabs[ai];
-        ui.horizontal(|ui| {
-            theme::muted(ui, format!("{}행 {}열 · {} B", cursor_line.0, cursor_line.1, b.text.len()));
-            if b.dirty() {
-                theme::chip(ui, "반영 안 됨", theme::GOLD);
-            }
-            let errors = self.issues.iter().filter(|i| i.error).count();
-            let warns = self.issues.len() - errors;
-            if errors > 0 {
-                theme::chip(ui, &format!("오류 {errors}"), theme::DANGER);
-            } else {
-                theme::chip(ui, "컴파일 통과", theme::ACCENT_TEXT);
-            }
-            if warns > 0 {
-                theme::chip(ui, &format!("경고 {warns}"), theme::GOLD);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                theme::muted(ui, "Tab 들여쓰기 · Ctrl+F 찾기 · Ctrl+Z / Ctrl+Y");
-            });
-        });
-        let arrow = if self.log_open { "▾" } else { "▸" };
-        if ui.add(egui::Label::new(RichText::new(format!("{arrow} 작업 내역 ({})", self.log.len())).font(theme::font_label())).sense(Sense::click())).clicked() {
-            self.log_open = !self.log_open;
-        }
-        if self.log_open {
-            egui::ScrollArea::vertical().id_salt("shader_log").max_height(110.0).stick_to_bottom(true).show(ui, |ui| {
-                if self.log.is_empty() {
-                    theme::muted(ui, "아직 기록이 없습니다.");
-                }
-                for l in &self.log {
-                    ui.label(RichText::new(l).font(theme::font_small()).color(theme::INK_MUTED));
-                }
-            });
-        }
+        self.cursor = cursor_line;
         status
     }
 
@@ -855,12 +968,7 @@ impl ShaderWorkspace {
                         let mut job = egui::text::LayoutJob::default();
                         job.append(&name, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(13.0), color: if active { theme::INK } else { theme::INK_MUTED }, italics: !b.pinned, ..Default::default() });
                         let galley = ui.painter().layout_job(job);
-                        let (icon, icon_c) = match Kind::of(&b.rel) {
-                            Kind::Vertex => ("V", theme::CYAN),
-                            Kind::Fragment => ("F", Color32::from_rgb(0xe0, 0x7a, 0xc8)),
-                            Kind::Include => ("G", theme::GOLD),
-                            _ => ("{}", theme::GOLD),
-                        };
+                        let (icon, icon_c) = kind_icon(&b.rel);
                         let w = 12.0 + 16.0 + galley.size().x + 8.0 + 20.0 + 6.0;
                         let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
                         let close_r = Rect::from_center_size(pos2(r.max.x - 16.0, r.center().y), vec2(20.0, 20.0));
@@ -949,21 +1057,55 @@ impl ShaderWorkspace {
         });
     }
 
-    // ───────────────────────── 오른쪽 패널 ─────────────────────────
+    // ───────────────────────── 아래 패널 · 상태 표시줄 ─────────────────────────
 
-    fn inspector(&mut self, ui: &mut Ui, pack: Option<&Pack>, vanilla: Option<&Vanilla>) {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-            for (i, t) in RIGHT_TABS.iter().enumerate() {
-                if theme::mini_button(ui, t, self.right_tab == i).clicked() {
-                    self.right_tab = i;
+    /// VS Code 의 아래 패널: 문제 · 연결 · 입력·상수 · 정보 · 원본 비교 · 작업 내역
+    fn bottom_panel(&mut self, ui: &mut Ui, pack: Option<&Pack>, vanilla: Option<&Vanilla>) {
+        let problems = self.issues.len() + self.all_issues.as_ref().map_or(0, |a| a.len());
+        let tabs: [(usize, String); 6] = [
+            (4, format!("문제 {problems}")),
+            (0, "연결".into()),
+            (1, "입력·상수".into()),
+            (2, "정보".into()),
+            (3, "원본 비교".into()),
+            (5, format!("작업 내역 {}", self.log.len())),
+        ];
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = theme::SPACE_5;
+            for (i, label) in &tabs {
+                let on = self.right_tab == *i;
+                let galley = ui.painter().layout_no_wrap(label.clone(), theme::font_small(), if on { theme::INK } else { theme::INK_MUTED });
+                let (r, resp) = ui.allocate_exact_size(vec2(galley.size().x, 26.0), Sense::click());
+                let c = if on || resp.hovered() { theme::INK } else { theme::INK_MUTED };
+                ui.painter().galley(pos2(r.min.x, r.center().y - galley.size().y / 2.0), galley, c);
+                if on {
+                    ui.painter().rect_filled(Rect::from_min_size(pos2(r.min.x, r.max.y - 2.0), vec2(r.width(), 2.0)), 0.0, theme::ACCENT_TEXT);
+                }
+                if resp.clicked() {
+                    self.right_tab = *i;
                 }
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::mini_button(ui, "×", false).on_hover_text("패널 닫기 (Ctrl+J)").clicked() {
+                    self.panel_open = false;
+                }
+            });
         });
-        ui.add_space(theme::SPACE_3);
+        ui.add_space(theme::SPACE_1);
+        if self.right_tab == 5 {
+            egui::ScrollArea::vertical().id_salt("shader_log").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                if self.log.is_empty() {
+                    theme::muted(ui, "아직 기록이 없습니다.");
+                }
+                for l in &self.log {
+                    ui.label(RichText::new(l).font(theme::font_small()).color(theme::INK_MUTED));
+                }
+            });
+            return;
+        }
         let Some(ai) = self.active.filter(|i| *i < self.tabs.len()) else {
             if self.right_tab == 4 {
-                self.issue_list(ui, pack, vanilla, true);
+                egui::ScrollArea::vertical().id_salt("shader_inspector").auto_shrink([false, false]).show(ui, |ui| self.issue_list(ui, pack, vanilla, true));
             } else {
                 theme::muted(ui, "파일을 열면 연결·입력·정보를 보여 줍니다.");
             }
@@ -977,6 +1119,56 @@ impl ShaderWorkspace {
             3 => self.tab_diff(ui, vanilla, &rel),
             _ => self.issue_list(ui, pack, vanilla, false),
         });
+    }
+
+    /// 맨 아래 상태 표시줄. 오류·경고를 누르면 문제 패널, 오른쪽 끝은 패널 열기/닫기.
+    fn status_bar(&mut self, ui: &mut Ui, bar: Rect) {
+        let p = ui.painter().clone();
+        p.rect_filled(bar, 0.0, theme::ACCENT_SHADOW);
+        let font = theme::font_small();
+        let y = bar.center().y;
+        let item = |ui: &mut Ui, x: f32, text: &str, color: Color32, right: bool, salt: &str| -> (f32, egui::Response) {
+            let g = p.layout_no_wrap(text.to_string(), font.clone(), color);
+            let w = g.size().x + 16.0;
+            let r = if right { Rect::from_min_max(pos2(x - w, bar.min.y), pos2(x, bar.max.y)) } else { Rect::from_min_max(pos2(x, bar.min.y), pos2(x + w, bar.max.y)) };
+            let resp = ui.interact(r, egui::Id::unique(("shader_status", salt)), Sense::click());
+            if resp.hovered() {
+                p.rect_filled(r, 0.0, theme::ACCENT_HOVER);
+            }
+            p.galley(pos2(r.min.x + 8.0, y - g.size().y / 2.0), g, color);
+            (if right { r.min.x } else { r.max.x }, resp)
+        };
+        let active = self.active.filter(|i| *i < self.tabs.len());
+        let mut x = bar.min.x + 4.0;
+        if active.is_some() {
+            let errors = self.issues.iter().filter(|i| i.error).count();
+            let warns = self.issues.len() - errors;
+            let text = if errors + warns == 0 { "컴파일 통과".to_string() } else { format!("오류 {errors} · 경고 {warns}") };
+            let (nx, resp) = item(ui, x, &text, if errors > 0 { theme::DANGER } else { theme::ON_ACCENT }, false, "problems");
+            if resp.on_hover_text("문제 패널 열기").clicked() {
+                self.right_tab = 4;
+                self.panel_open = true;
+            }
+            x = nx;
+            if active.is_some_and(|i| self.tabs[i].dirty()) {
+                item(ui, x, "● 반영 안 됨 (Ctrl+S)", theme::FOCUS, false, "dirty");
+            }
+        }
+        let mut rx = bar.max.x - 4.0;
+        let (nx, resp) = item(ui, rx, if self.panel_open { "패널 ▾" } else { "패널 ▴" }, theme::ON_ACCENT, true, "panel");
+        if resp.on_hover_text("아래 패널 열기/닫기 (Ctrl+J)").clicked() {
+            self.panel_open = !self.panel_open;
+        }
+        rx = nx;
+        let ver = format!("Java {} · {}", self.ver_label, self.gen_label());
+        rx = item(ui, rx, &ver, theme::ON_ACCENT, true, "ver").0;
+        rx = item(ui, rx, &format!("GLSL {}", self.glsl), theme::ON_ACCENT, true, "glsl").0;
+        if let Some(i) = active {
+            let rel = self.tabs[i].rel.clone();
+            rx = item(ui, rx, Kind::of(&rel).label(), theme::ON_ACCENT, true, "kind").0;
+            let (l, c) = self.cursor;
+            item(ui, rx, &format!("줄 {l}, 열 {c}"), theme::ON_ACCENT, true, "cursor");
+        }
     }
 
     fn link_button(&mut self, ui: &mut Ui, pack: Option<&Pack>, vanilla: Option<&Vanilla>, rel: &str, extra: &str, ok: bool) {
@@ -1705,6 +1897,125 @@ impl ShaderWorkspace {
 }
 
 /// 출력 → 입력 연결선 (가로 방향 곡선)
+/// 들여쓰기 안내선 색 (VS Code 처럼 옅게)
+const INDENT_GUIDE: Color32 = Color32::from_rgba_premultiplied(0x2a, 0x2a, 0x2a, 0x2a);
+
+/// 줄마다 그릴 들여쓰기 안내선 수 (4칸 = 한 단계, 탭은 4칸).
+/// 빈 줄은 위아래 글자 있는 줄 중 얕은 쪽을 따라 선이 끊기지 않게 한다.
+fn indent_guides(text: &str) -> Vec<usize> {
+    let lv: Vec<Option<usize>> = text
+        .split('\n')
+        .map(|l| (!l.trim().is_empty()).then(|| l.chars().take_while(|c| *c == ' ' || *c == '\t').map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>() / 4))
+        .collect();
+    let mut prev = vec![0; lv.len()];
+    let mut last = 0;
+    for (i, v) in lv.iter().enumerate() {
+        if let Some(v) = v {
+            last = *v;
+        }
+        prev[i] = last;
+    }
+    let mut out = vec![0; lv.len()];
+    let mut next = 0;
+    for i in (0..lv.len()).rev() {
+        match lv[i] {
+            Some(v) => {
+                next = v;
+                out[i] = v;
+            }
+            None => out[i] = prev[i].min(next),
+        }
+    }
+    out
+}
+
+/// 반영 전 내용(saved)과 비교해 지금 내용에서 바뀐 줄. 앞뒤 같은 줄을 빼고 가운데를 바뀐 줄로 본다.
+/// 줄을 지우기만 했으면 지운 자리의 줄 하나를 표시한다.
+fn changed_lines(saved: &str, text: &str) -> Vec<bool> {
+    let b: Vec<&str> = text.split('\n').collect();
+    let mut out = vec![false; b.len()];
+    if saved == text {
+        return out;
+    }
+    let a: Vec<&str> = saved.split('\n').collect();
+    let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let room = a.len().min(b.len()) - pre;
+    let suf = a.iter().rev().zip(b.iter().rev()).take(room).take_while(|(x, y)| x == y).count();
+    let end = b.len() - suf;
+    if pre < end {
+        out[pre..end].iter_mut().for_each(|v| *v = true);
+    } else {
+        out[pre.min(b.len() - 1)] = true;
+    }
+    out
+}
+
+struct RulerMarks<'a> {
+    lines: usize,
+    errors: &'a HashMap<usize, bool>,
+    finds: &'a [usize],
+    modified: &'a [bool],
+    cursor: usize,
+}
+
+/// 편집기 오른쪽 정보 줄: 보이는 범위, 수정한 줄(왼쪽 칸), 찾은 글자·커서(가운데), 오류·경고(오른쪽).
+/// 누르거나 끌면 그 위치로 옮길 세로 스크롤 값을 돌려준다.
+fn overview_ruler(ui: &Ui, r: Rect, resp: &egui::Response, view: (f32, f32, f32), m: &RulerMarks) -> Option<f32> {
+    let (off, content_h, view_h) = view;
+    let p = ui.painter();
+    p.rect_filled(r, 0.0, theme::SURFACE_1);
+    let h = r.height();
+    let total = m.lines.max(1) as f32;
+    let y_of = |l: usize| r.top() + (l as f32 + 0.5) / total * h;
+    let scrollable = content_h > view_h + 1.0;
+    if scrollable {
+        let t = r.top() + off / content_h * h;
+        let vh = (view_h / content_h * h).max(16.0);
+        let a = if resp.dragged() { 70 } else if resp.hovered() { 50 } else { 30 };
+        p.rect_filled(Rect::from_min_size(pos2(r.left(), t), vec2(r.width(), vh)), 0.0, Color32::from_white_alpha(a));
+    }
+    let lane = |x0: f32, x1: f32, l: usize, c: Color32| {
+        let y = y_of(l);
+        p.rect_filled(Rect::from_min_max(pos2(r.left() + x0, y - 1.5), pos2(r.left() + x1, y + 1.5)), 0.0, c);
+    };
+    for (i, _) in m.modified.iter().enumerate().filter(|(_, v)| **v) {
+        lane(0.0, 4.0, i, theme::ACCENT_TEXT);
+    }
+    for l in m.finds {
+        lane(4.0, 9.0, *l, theme::CYAN);
+    }
+    lane(0.0, r.width(), m.cursor, theme::INK_MUTED);
+    // 경고를 먼저 그려 같은 자리의 오류가 위에 보이게 한다
+    for err in [false, true] {
+        for (l, e) in m.errors.iter().filter(|(_, e)| **e == err) {
+            lane(9.0, r.width(), *l, if *e { theme::DANGER } else { theme::GOLD });
+        }
+    }
+    let resp = resp.clone().on_hover_text("초록: 수정한 줄 · 파랑: 찾은 글자 · 빨강/노랑: 오류/경고 · 회색: 커서\n누르거나 끌면 그 위치로 이동합니다");
+    if scrollable && (resp.clicked() || resp.dragged()) {
+        let pos = resp.interact_pointer_pos()?;
+        let frac = ((pos.y - r.top()) / h).clamp(0.0, 1.0);
+        return Some((frac * content_h - view_h / 2.0).clamp(0.0, content_h - view_h));
+    }
+    None
+}
+
+/// 탐색기 폴더 이름: assets/ 뒤의 폴더 경로 (예: minecraft/shaders/core)
+fn folder_of(rel: &str) -> String {
+    let r = rel.strip_prefix("assets/").unwrap_or(rel);
+    r.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default()
+}
+
+/// 파일 종류 아이콘 글자와 색
+fn kind_icon(rel: &str) -> (&'static str, Color32) {
+    match Kind::of(rel) {
+        Kind::Vertex => ("V", theme::CYAN),
+        Kind::Fragment => ("F", Color32::from_rgb(0xe0, 0x7a, 0xc8)),
+        Kind::Include => ("G", theme::GOLD),
+        _ => ("{}", theme::GOLD),
+    }
+}
+
 fn wire(p: &egui::Painter, a: egui::Pos2, b: egui::Pos2, c: Color32) {
     let dx = ((b.x - a.x).abs() * 0.5).max(40.0);
     let shape = egui::epaint::CubicBezierShape::from_points_stroke([a, a + vec2(dx, 0.0), b - vec2(dx, 0.0), b], false, Color32::TRANSPARENT, egui::Stroke::new(2.5, c));
@@ -1854,4 +2165,22 @@ fn highlight(text: &str, json: bool, issue_lines: &HashMap<usize, bool>, find: &
         }
     }
     job
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indent_guides_follow_levels_and_bridge_blank_lines() {
+        let text = "a {\n    b {\n        c;\n\n        d;\n    }\n\t}\n";
+        assert_eq!(indent_guides(text), vec![0, 1, 2, 2, 2, 1, 1, 0]);
+    }
+
+    #[test]
+    fn changed_lines_marks_middle_and_deletions() {
+        assert_eq!(changed_lines("a\nb\nc", "a\nb\nc"), vec![false; 3]);
+        assert_eq!(changed_lines("a\nb\nc", "a\nX\nY\nc"), vec![false, true, true, false]);
+        assert_eq!(changed_lines("a\nb\nc", "a\nc"), vec![false, true]);
+    }
 }

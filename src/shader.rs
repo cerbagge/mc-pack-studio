@@ -84,11 +84,6 @@ impl Kind {
     }
 }
 
-/// 후처리에 쓰이는 파일인지 (목록의 "후처리" 거르기)
-pub fn is_post(rel: &str) -> bool {
-    rel.contains("/post_effect/") || rel.contains("/shaders/post/") || rel.contains("/shaders/program/")
-}
-
 /// 셰이더 작업 공간에서 다루는 파일인지
 pub fn is_shader_file(rel: &str) -> bool {
     let in_dir = rel.starts_with("assets/") && (rel.contains("/shaders/") || rel.contains("/post_effect/"));

@@ -52,6 +52,8 @@ impl Default for CanvasStyle {
 #[serde(default)]
 pub struct Settings {
     pub canvas: CanvasStyle,
+    /// 시작할 때 새 버전을 확인하지 않는다
+    pub skip_update_check: bool,
 }
 
 fn path() -> Option<PathBuf> {

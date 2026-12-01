@@ -6,6 +6,7 @@ mod cem;
 mod colorpick;
 mod download;
 mod give;
+mod gui_tex;
 mod mobs;
 mod model;
 mod nbt;
@@ -18,6 +19,7 @@ mod shader_ui;
 mod preview3d;
 mod skin;
 mod theme;
+mod update;
 mod versions;
 
 use eframe::egui;

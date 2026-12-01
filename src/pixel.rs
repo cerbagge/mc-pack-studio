@@ -49,6 +49,8 @@ pub struct PixelEditor {
     pub style: CanvasStyle,
     hover: Option<(u32, u32)>,
     picker: ColorPicker,
+    /// .mcmeta 에서 animation 말고 다른 항목 (GUI 그림의 9분할 설정 등). 저장할 때 그대로 남긴다.
+    extra_meta: serde_json::Map<String, Value>,
 }
 
 impl Default for PixelEditor {
@@ -83,6 +85,7 @@ impl Default for PixelEditor {
             style: CanvasStyle::default(),
             hover: None,
             picker: ColorPicker::default(),
+            extra_meta: serde_json::Map::new(),
         }
     }
 }
@@ -98,6 +101,9 @@ impl PixelEditor {
         *self = PixelEditor { color: self.color, color2: self.color2, recent: std::mem::take(&mut self.recent), tool: self.tool, grid: self.grid, hide_frames: self.hide_frames, ..Default::default() };
         self.rel = rel.to_string();
         if let Some(meta) = mcmeta.and_then(|m| serde_json::from_slice::<Value>(m).ok()) {
+            if let Some(o) = meta.as_object() {
+                self.extra_meta = o.iter().filter(|(k, _)| *k != "animation").map(|(k, v)| (k.clone(), v.clone())).collect();
+            }
             let a = &meta["animation"];
             if a.is_object() {
                 self.anim = true;
@@ -248,14 +254,20 @@ impl PixelEditor {
         Some(out.into_inner())
     }
 
+    fn animated(&self) -> bool {
+        self.anim && self.frames() > 1
+    }
+
     pub fn mcmeta(&self) -> Option<Value> {
-        (self.anim && self.frames() > 1).then(|| {
+        let mut m = self.extra_meta.clone();
+        if self.animated() {
             let mut a = json!({ "frametime": self.frametime.round().max(1.0) as u32 });
             if self.interpolate {
                 a["interpolate"] = json!(true);
             }
-            json!({ "animation": a })
-        })
+            m.insert("animation".into(), a);
+        }
+        (!m.is_empty()).then_some(Value::Object(m))
     }
 
     pub fn save(&mut self, pack: &Pack) -> Res<String> {
@@ -270,7 +282,7 @@ impl PixelEditor {
             None => pack.remove(&meta_rel),
         }
         self.dirty = false;
-        Ok(format!("{} 을(를) 팩에 저장했습니다{}.", self.rel, if self.mcmeta().is_some() { " (애니메이션 포함)" } else { "" }))
+        Ok(format!("{} 을(를) 팩에 저장했습니다{}.", self.rel, if self.animated() { " (애니메이션 포함)" } else { "" }))
     }
 
     fn apply_tool(&mut self, x: u32, y: u32) {
@@ -819,6 +831,11 @@ mod tests {
         assert_eq!(ed.frames(), 3);
         ed.frametime = 4.0;
         assert_eq!(ed.mcmeta().unwrap(), json!({"animation": {"frametime": 4}}));
+        // GUI 그림의 9분할 설정은 애니메이션이 없어도 남는다
+        let gui = json!({"gui": {"scaling": {"type": "nine_slice", "width": 200, "height": 20, "border": 3}}});
+        let mut g = PixelEditor::default();
+        g.load("x.png", &ed.png_bytes().unwrap(), Some(gui.to_string().as_bytes())).unwrap();
+        assert_eq!(g.mcmeta().unwrap(), gui);
         ed.frame = 1;
         ed.delete_frame();
         assert_eq!(ed.frames(), 2);
